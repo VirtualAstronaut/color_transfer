@@ -1,4 +1,4 @@
-const CACHE_NAME = 'opticlink-v4';
+const CACHE_NAME = 'opticlink-v5';
 const ASSETS = [
   './',
   './index.html',

@@ -25,8 +25,6 @@ const PHY_MODULES = {
   'ofdm-2d': phyOfdm,
 };
 
-const MIN_RX_SCAN_INTERVAL_MS = 33; // Cap active camera decoding at ~30 FPS to avoid thermal throttling
-
 const $ = (id) => document.getElementById(id);
 
 const els = {
@@ -161,8 +159,13 @@ function getPayloadBytes() {
   return activeTxPhy().getPacketSize(activeTxProfile()) - PACKET_OVERHEAD;
 }
 
-function modeBadgeText(mode, gridSize) {
+function modeBadgeText(mode, gridSize, cols, rows) {
   if (mode === 'ofdm-2d') return `OFDM ${gridSize || 64}×${gridSize || 64}`;
+  if (cols && rows) return `RGB ${cols}×${rows}`;
+  if (typeof gridSize === 'string' && phyRgb.PROFILES[gridSize]) {
+    const p = phyRgb.PROFILES[gridSize];
+    return `RGB ${p.cols}×${p.rows}`;
+  }
   return `RGB ${gridSize || 48}×${gridSize || 48}`;
 }
 
@@ -188,8 +191,14 @@ const state = {
   rxStream: null,
   rxRunning: false,
   rxRafId: null,
+  rxVfcId: null,
+  rxLastVideoTime: -1,
   rxProcessing: false,
-  rxLastScanAt: 0,
+  rxPrevQuad: null,
+  rxLastSuccessSeq: null,
+  rxLastSuccessAtMs: 0,
+  rxTornDrops: 0,
+  rxEarlyDupSkips: 0,
   rxCaptureCanvas: document.createElement('canvas'),
   rxCaptureCtx: null,
   rxDevices: [],
@@ -207,6 +216,9 @@ const state = {
   rxRsFailed: 0,
   rxLockedMode: null,
   rxLockedGridSize: null,
+  rxLockedProfile: null,
+  rxLockedCols: null,
+  rxLockedRows: null,
   rxCompletedBlobUrl: null,
   rxCompletedFile: null,
   rxCompletedSnapshot: null,
@@ -282,9 +294,14 @@ function updateSettingsUI() {
     btn.classList.toggle('active', btn.dataset.profile === state.profile);
   }
 
+  const spec = phyRgb.PROFILES[state.profile] || phyRgb.PROFILES.balanced;
   const phyLabel = isOfdm
     ? 'OFDM 64×64'
-    : `RGB ${phyRgb.PROFILES[state.profile].gridSize}×${phyRgb.PROFILES[state.profile].gridSize}`;
+    : `RGB ${spec.cols}×${spec.rows}`;
+  const totalCols = isOfdm ? 70 : spec.cols + phyRgb.QUIET_ZONE_CELLS * 2;
+  const totalRows = isOfdm ? 70 : spec.rows + phyRgb.QUIET_ZONE_CELLS * 2;
+  els.emitterFrame.style.setProperty('--tx-aspect', `${totalCols} / ${totalRows}`);
+  els.emitterFrame.style.setProperty('--tx-aspect-num', String(totalCols / totalRows));
   els.activePhySummary.textContent = phyLabel;
   els.sendSettingsMeta.textContent = `${isOfdm ? 'OFDM' : 'RGB'} · ${state.fps} FPS`;
   els.fpsReadout.textContent = `${state.fps} FPS`;
@@ -669,13 +686,17 @@ function updateReceiveTelemetry(now = performance.now()) {
       : `${snap.received} / ${snap.needed}`;
     els.rxDecodeMs.textContent = snap.avgDecodeMs > 0 ? `avg ${snap.avgDecodeMs.toFixed(1)} ms` : '—';
     els.rxReadsPps.textContent = `${snap.avgReadsPps.toFixed(1)}/s`;
+    const tearText = snap.tornDrops > 0 ? ` · ${snap.tornDrops} tear` : '';
     els.rxCrcStats.textContent = snap.crcDropPct != null
-      ? `${snap.crcErrors} (${snap.crcDropPct}%)${snap.rsFixedText}`
-      : `${snap.crcErrors}${snap.rsFixedText}`;
-    els.rxDupes.textContent = String(snap.duplicatePackets);
+      ? `${snap.crcErrors} (${snap.crcDropPct}%)${snap.rsFixedText}${tearText}`
+      : `${snap.crcErrors}${snap.rsFixedText}${tearText}`;
+    els.rxDupes.textContent = snap.earlyDupSkips > 0
+      ? `${snap.duplicatePackets + snap.earlyDupSkips} (${snap.earlyDupSkips} early)`
+      : String(snap.duplicatePackets);
+    const tearMeta = snap.tornDrops > 0 ? ` · ${snap.tornDrops}t` : '';
     els.rxDetailsMeta.textContent = snap.rsCorrectedBytes > 0
-      ? `${snap.modeLabel} · ${snap.rsCorrectedBytes}B RS · ${snap.crcErrors} CRC`
-      : `${snap.modeLabel} · ${snap.crcErrors} CRC`;
+      ? `${snap.modeLabel} · ${snap.rsCorrectedBytes}B RS · ${snap.crcErrors} CRC${tearMeta}`
+      : `${snap.modeLabel} · ${snap.crcErrors} CRC${tearMeta}`;
   } else {
     els.rxTelemetry.classList.remove('frozen');
     pruneRolling(state.rxScanTimes, now);
@@ -712,15 +733,19 @@ function updateReceiveTelemetry(now = performance.now()) {
     const rsText = state.rxRsCorrectedBytes > 0 || state.rxRsFailed > 0
       ? ` · RS ${state.rxRsCorrectedBytes}B/${state.rxRsFailed}f`
       : '';
-    els.rxCrcStats.textContent = `${st.crcErrors}${rsText}`;
-    els.rxDupes.textContent = String(st.duplicatePackets);
+    const tearText = state.rxTornDrops > 0 ? ` · ${state.rxTornDrops} tear` : '';
+    els.rxCrcStats.textContent = `${st.crcErrors}${rsText}${tearText}`;
+    els.rxDupes.textContent = state.rxEarlyDupSkips > 0
+      ? `${st.duplicatePackets + state.rxEarlyDupSkips} (${state.rxEarlyDupSkips} early)`
+      : String(st.duplicatePackets);
 
     const shortMode = state.rxLockedMode
       ? (state.rxLockedMode === 'ofdm-2d' ? 'OFDM' : 'RGB')
       : 'Auto';
+    const tearMeta = state.rxTornDrops > 0 ? ` · ${state.rxTornDrops}t` : '';
     els.rxDetailsMeta.textContent = state.rxRsCorrectedBytes > 0
-      ? `${shortMode} · ${state.rxRsCorrectedBytes}B RS · ${st.crcErrors} CRC`
-      : `${shortMode} · ${st.crcErrors} CRC`;
+      ? `${shortMode} · ${state.rxRsCorrectedBytes}B RS · ${st.crcErrors} CRC${tearMeta}`
+      : `${shortMode} · ${st.crcErrors} CRC${tearMeta}`;
   }
 
   if (st.metadata) {
@@ -738,7 +763,7 @@ function updateReceiveTelemetry(now = performance.now()) {
   }
 
   els.rxModeVal.textContent = state.rxLockedMode
-    ? modeBadgeText(state.rxLockedMode, state.rxLockedGridSize)
+    ? modeBadgeText(state.rxLockedMode, state.rxLockedGridSize, state.rxLockedCols, state.rxLockedRows)
     : 'Auto';
 
   if (st.isComplete && st.file && !state.rxCompletedSnapshot) {
@@ -779,6 +804,8 @@ function showCompletedFile(file, st, now = performance.now()) {
     crcErrors: st.crcErrors,
     crcDropPct,
     duplicatePackets: st.duplicatePackets,
+    earlyDupSkips: state.rxEarlyDupSkips,
+    tornDrops: state.rxTornDrops,
     received: st.received,
     needed: st.needed,
     overheadRatio,
@@ -823,8 +850,16 @@ function resetDecoder() {
   state.rxRsCorrectedBytes = 0;
   state.rxRsCodewordsFixed = 0;
   state.rxRsFailed = 0;
+  state.rxTornDrops = 0;
+  state.rxEarlyDupSkips = 0;
+  state.rxPrevQuad = null;
+  state.rxLastSuccessSeq = null;
+  state.rxLastSuccessAtMs = 0;
   state.rxLockedMode = null;
   state.rxLockedGridSize = null;
+  state.rxLockedProfile = null;
+  state.rxLockedCols = null;
+  state.rxLockedRows = null;
   state.rxCompletedFile = null;
   state.rxCompletedSnapshot = null;
   if (state.rxCompletedBlobUrl) {
@@ -845,9 +880,19 @@ function resetDecoder() {
   updateReceiveTelemetry();
 }
 
-function detectAuto(imageData) {
-  const quad = findFiducialQuad(imageData, { expectedMode: 'auto', maxDim: 560 });
-  if (!quad) return null;
+function detectAuto(imageData, now, isStaticImage) {
+  const quad = findFiducialQuad(imageData, {
+    expectedMode: 'auto',
+    maxDim: 560,
+    prevQuad: isStaticImage ? null : state.rxPrevQuad,
+  });
+  if (!quad) {
+    if (!isStaticImage) state.rxPrevQuad = null;
+    return null;
+  }
+  if (!isStaticImage) {
+    state.rxPrevQuad = quad.hasPredicted ? null : quad;
+  }
 
   if (quad.mode === 'ofdm-2d') {
     return phyOfdm.detectFrame(imageData, {
@@ -857,18 +902,23 @@ function detectAuto(imageData) {
   }
   return phyRgb.detectFrame(imageData, {
     preDetectedQuad: quad,
-    gridSizeHint: state.rxLockedMode === 'rgb-grid' ? state.rxLockedGridSize : undefined,
+    gridSizeHint: !isStaticImage && state.rxLockedMode === 'rgb-grid'
+      ? (state.rxLockedProfile ?? state.rxLockedGridSize)
+      : undefined,
+    lastSuccessSeq: !isStaticImage && state.rxLockedMode === 'rgb-grid' ? state.rxLastSuccessSeq : null,
+    lastSuccessAgeMs: state.rxLastSuccessAtMs > 0 ? (now - state.rxLastSuccessAtMs) : Infinity,
+    ignoreDuplicate: isStaticImage,
     returnGeometryOnFail: true,
   });
 }
 
-async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
+async function processImageData(imageData, { drawLiveOverlay = true, isStaticImage = false } = {}) {
   if (state.rxCompletedSnapshot) return { detected: null, packetAccepted: false };
 
   const now = performance.now();
   const prevUniqueData = state.decoder.uniqueDataPackets;
   const prevUniqueBytes = state.decoder.uniqueDataBytes;
-  const detected = detectAuto(imageData);
+  const detected = detectAuto(imageData, now, isStaticImage);
 
   state.rxScanTimes.push({ t: now });
   if (detected) {
@@ -878,17 +928,49 @@ async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
     state.rxTotalDecodeCount++;
     if (detected.rsCorrectedBytes) state.rxRsCorrectedBytes += detected.rsCorrectedBytes;
     if (detected.rsCodewordsFixed) state.rxRsCodewordsFixed += detected.rsCodewordsFixed;
-    if (detected.rsFailed) state.rxRsFailed++;
+    if (detected.status === 'torn') state.rxTornDrops++;
+    else if (detected.status === 'duplicate') state.rxEarlyDupSkips++;
+    else if (detected.rsFailed) state.rxRsFailed++;
   }
 
   let packetAccepted = false;
-  if (detected && detected.packetBytes) {
+  let overlayHealthy = false;
+  if (detected && detected.status === 'duplicate') {
+    overlayHealthy = true;
+    updateSwatches(detected.centroids);
+    if (drawLiveOverlay) {
+      const badgeMode = state.rxLockedMode || detected.mode;
+      const badgeSize = state.rxLockedMode === detected.mode ? detected.gridSize : (state.rxLockedGridSize || detected.gridSize);
+      const badgeCols = state.rxLockedMode === detected.mode ? detected.cols : state.rxLockedCols;
+      const badgeRows = state.rxLockedMode === detected.mode ? detected.rows : state.rxLockedRows;
+      els.rxGridBadge.textContent = modeBadgeText(badgeMode, badgeSize, badgeCols, badgeRows);
+      els.rxGridBadge.hidden = false;
+    }
+  } else if (detected && detected.status === 'torn') {
+    if (drawLiveOverlay) {
+      const showMode = state.rxLockedMode || detected.mode;
+      els.rxGridBadge.textContent = `${modeBadgeText(showMode, detected.gridSize, detected.cols, detected.rows)} · tear`;
+      els.rxGridBadge.hidden = false;
+    }
+  } else if (detected && detected.packetBytes) {
     updateSwatches(detected.centroids);
     const res = await state.decoder.ingestPacket(detected.packetBytes);
     if (res.accepted) {
       packetAccepted = true;
+      overlayHealthy = true;
       state.rxLockedMode = detected.mode;
       state.rxLockedGridSize = detected.gridSize;
+      state.rxLockedProfile = detected.profile ?? null;
+      state.rxLockedCols = detected.cols ?? detected.gridSize ?? null;
+      state.rxLockedRows = detected.rows ?? detected.gridSize ?? null;
+      // Only update lastSuccessSeq after BOTH RS-FEC and transport CRC-32 pass
+      if (detected.frameSeq != null) {
+        state.rxLastSuccessSeq = detected.frameSeq;
+        state.rxLastSuccessAtMs = now;
+      } else {
+        state.rxLastSuccessSeq = null;
+        state.rxLastSuccessAtMs = 0;
+      }
       state.rxValidTimes.push({ t: now });
 
       if (state.decoder.uniqueDataPackets > prevUniqueData) {
@@ -899,56 +981,75 @@ async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
     if (drawLiveOverlay) {
       const badgeMode = state.rxLockedMode || detected.mode;
       const badgeSize = state.rxLockedMode === detected.mode ? detected.gridSize : (state.rxLockedGridSize || detected.gridSize);
-      els.rxGridBadge.textContent = modeBadgeText(badgeMode, badgeSize);
+      const badgeCols = state.rxLockedMode === detected.mode ? detected.cols : state.rxLockedCols;
+      const badgeRows = state.rxLockedMode === detected.mode ? detected.rows : state.rxLockedRows;
+      els.rxGridBadge.textContent = modeBadgeText(badgeMode, badgeSize, badgeCols, badgeRows);
       els.rxGridBadge.hidden = false;
     }
   } else if (detected && drawLiveOverlay) {
     const showMode = state.rxLockedMode || detected.mode;
     const showSize = state.rxLockedMode === 'rgb-grid' ? state.rxLockedGridSize : detected.gridSize;
-    els.rxGridBadge.textContent = `${modeBadgeText(showMode, showSize)} · sync`;
+    const showCols = state.rxLockedMode === 'rgb-grid' ? (detected.cols ?? state.rxLockedCols) : detected.cols;
+    const showRows = state.rxLockedMode === 'rgb-grid' ? (detected.rows ?? state.rxLockedRows) : detected.rows;
+    els.rxGridBadge.textContent = `${modeBadgeText(showMode, showSize, showCols, showRows)} · sync`;
     els.rxGridBadge.hidden = false;
   } else if (drawLiveOverlay) {
     els.rxGridBadge.hidden = true;
   }
 
   if (drawLiveOverlay && !state.rxCompletedSnapshot) {
-    const showCorners = detected?.corners && (!state.rxLockedMode || packetAccepted || detected.mode === state.rxLockedMode)
+    const showCorners = detected?.corners && (!state.rxLockedMode || overlayHealthy || detected.mode === state.rxLockedMode)
       ? detected.corners
       : null;
-    drawOverlay(showCorners, detected?.mode, packetAccepted, imageData.width, imageData.height);
+    drawOverlay(showCorners, detected?.mode, overlayHealthy, imageData.width, imageData.height);
   }
 
   updateReceiveTelemetry(now);
   return { detected, packetAccepted };
 }
 
-function rxLoop(now) {
+function captureAndDecodeCurrentVideoFrame() {
+  const video = els.rxVideo;
+  if (video.readyState < 2 || state.rxProcessing) return;
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (vw <= 0 || vh <= 0) return;
+
+  if (state.rxCaptureCanvas.width !== vw || state.rxCaptureCanvas.height !== vh) {
+    state.rxCaptureCanvas.width = vw;
+    state.rxCaptureCanvas.height = vh;
+  }
+  state.rxCaptureCtx.drawImage(video, 0, 0, vw, vh);
+  const imageData = state.rxCaptureCtx.getImageData(0, 0, vw, vh);
+  state.rxProcessing = true;
+  processImageData(imageData)
+    .catch(() => {})
+    .finally(() => {
+      state.rxProcessing = false;
+    });
+}
+
+function scheduleNextRxFrame() {
   if (!state.rxRunning) return;
   const video = els.rxVideo;
-  if (
-    video.readyState >= 2 &&
-    !state.rxProcessing &&
-    now - state.rxLastScanAt >= MIN_RX_SCAN_INTERVAL_MS
-  ) {
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    if (vw > 0 && vh > 0) {
-      state.rxLastScanAt = now;
-      if (state.rxCaptureCanvas.width !== vw || state.rxCaptureCanvas.height !== vh) {
-        state.rxCaptureCanvas.width = vw;
-        state.rxCaptureCanvas.height = vh;
+  if (typeof video.requestVideoFrameCallback === 'function') {
+    state.rxVfcId = video.requestVideoFrameCallback(() => {
+      state.rxVfcId = null;
+      if (!state.rxRunning) return;
+      captureAndDecodeCurrentVideoFrame();
+      scheduleNextRxFrame();
+    });
+  } else {
+    state.rxRafId = requestAnimationFrame(() => {
+      state.rxRafId = null;
+      if (!state.rxRunning) return;
+      if (video.readyState >= 2 && video.currentTime !== state.rxLastVideoTime) {
+        state.rxLastVideoTime = video.currentTime;
+        captureAndDecodeCurrentVideoFrame();
       }
-      state.rxCaptureCtx.drawImage(video, 0, 0, vw, vh);
-      const imageData = state.rxCaptureCtx.getImageData(0, 0, vw, vh);
-      state.rxProcessing = true;
-      processImageData(imageData)
-        .catch(() => {})
-        .finally(() => {
-          state.rxProcessing = false;
-        });
-    }
+      scheduleNextRxFrame();
+    });
   }
-  state.rxRafId = requestAnimationFrame(rxLoop);
 }
 
 async function refreshCameraDevices() {
@@ -984,6 +1085,7 @@ async function startCamera(deviceId = null) {
           ...baseConstraints,
           width: { ideal: 1920, min: 640 },
           height: { ideal: 1080, min: 480 },
+          frameRate: { ideal: 60 },
         },
       });
     } catch (err) {
@@ -1004,7 +1106,8 @@ async function startCamera(deviceId = null) {
     await els.rxVideo.play();
 
     state.rxRunning = true;
-    state.rxLastScanAt = 0;
+    state.rxLastVideoTime = -1;
+    state.rxPrevQuad = null;
     els.rxEmpty.hidden = true;
     els.rxEmpty.classList.remove('done');
     els.rxToggleBtn.textContent = 'Stop';
@@ -1012,10 +1115,11 @@ async function startCamera(deviceId = null) {
 
     const track = stream.getVideoTracks()[0];
     const s = track?.getSettings?.() || {};
-    els.rxStatus.textContent = s.width && s.height ? `Scanning · ${s.width}×${s.height}` : 'Scanning…';
+    const fpsTag = s.frameRate ? ` @ ${Math.round(s.frameRate)}fps` : '';
+    els.rxStatus.textContent = s.width && s.height ? `Scanning · ${s.width}×${s.height}${fpsTag}` : 'Scanning…';
 
     await refreshCameraDevices();
-    state.rxRafId = requestAnimationFrame(rxLoop);
+    scheduleNextRxFrame();
   } catch (err) {
     showNotice(els.rxNotice, `Camera error: ${err.message || err.name}`);
     els.rxStatus.textContent = 'Camera unavailable';
@@ -1025,8 +1129,14 @@ async function startCamera(deviceId = null) {
 
 function stopCamera({ preserveStatus = false, completed = false } = {}) {
   state.rxRunning = false;
-  if (state.rxRafId) cancelAnimationFrame(state.rxRafId);
+  if (state.rxVfcId != null && typeof els.rxVideo.cancelVideoFrameCallback === 'function') {
+    els.rxVideo.cancelVideoFrameCallback(state.rxVfcId);
+  }
+  state.rxVfcId = null;
+  if (state.rxRafId != null) cancelAnimationFrame(state.rxRafId);
   state.rxRafId = null;
+  state.rxLastVideoTime = -1;
+  state.rxPrevQuad = null;
   if (state.rxStream) {
     state.rxStream.getTracks().forEach((t) => t.stop());
     state.rxStream = null;
@@ -1062,13 +1172,18 @@ async function decodeStaticImageFile(file) {
     const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
     if (bitmap.close) bitmap.close();
 
-    const { detected, packetAccepted } = await processImageData(imageData, { drawLiveOverlay: false });
-    if (!detected || !detected.packetBytes) {
+    const { detected, packetAccepted } = await processImageData(imageData, {
+      drawLiveOverlay: false,
+      isStaticImage: true,
+    });
+    if (detected?.status === 'torn') {
+      showNotice(els.rxNotice, `${modeBadgeText(detected.mode, detected.gridSize, detected.cols, detected.rows)} rolling-shutter tear detected.`);
+    } else if (!detected || !detected.packetBytes) {
       showNotice(els.rxNotice, 'No RGB Grid or 2D FFT-OFDM frame detected in that image.');
     } else if (!packetAccepted) {
-      showNotice(els.rxNotice, `${modeBadgeText(detected.mode, detected.gridSize)} detected, but CRC rejected the packet.`);
+      showNotice(els.rxNotice, `${modeBadgeText(detected.mode, detected.gridSize, detected.cols, detected.rows)} detected, but CRC rejected the packet.`);
     } else if (!state.rxCompletedSnapshot) {
-      els.rxStatus.textContent = `Decoded ${modeBadgeText(detected.mode, detected.gridSize)} (${detected.decodeMs.toFixed(1)} ms)`;
+      els.rxStatus.textContent = `Decoded ${modeBadgeText(detected.mode, detected.gridSize, detected.cols, detected.rows)} (${detected.decodeMs.toFixed(1)} ms)`;
     }
   } catch (err) {
     showNotice(els.rxNotice, `Could not decode image: ${err.message}`);

@@ -487,6 +487,18 @@ body {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.seg-5 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.seg-5 > .seg-btn:nth-child(-n + 3) {
+  grid-column: span 2;
+}
+
+.seg-5 > .seg-btn:nth-child(n + 4) {
+  grid-column: span 3;
+}
+
 .seg-btn {
   appearance: none;
   border: 1px solid var(--border);
@@ -667,8 +679,8 @@ body {
 
 .emitter-frame {
   width: 100%;
-  max-width: 620px;
-  aspect-ratio: 1 / 1;
+  max-width: min(620px, calc(72dvh * var(--tx-aspect-num, 1)));
+  aspect-ratio: var(--tx-aspect, 1 / 1);
   background: #ffffff;
   border-radius: var(--radius-lg);
   padding: 12px;
@@ -681,6 +693,7 @@ body {
 .emitter-frame canvas {
   width: 100%;
   height: 100%;
+  object-fit: contain;
   display: block;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
@@ -700,8 +713,8 @@ body {
 }
 
 .emitter-frame.expanded canvas {
-  width: min(94vw, 94dvh);
-  height: min(94vw, 94dvh);
+  width: min(94vw, calc(94dvh * var(--tx-aspect-num, 1)));
+  height: min(94dvh, calc(94vw / var(--tx-aspect-num, 1)));
 }
 
 .expand-exit {
@@ -1064,7 +1077,7 @@ body {
   }
 
   .emitter-frame {
-    max-width: 440px;
+    max-width: min(440px, calc(66dvh * var(--tx-aspect-num, 1)));
     padding: 10px;
   }
 }

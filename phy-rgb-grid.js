@@ -4,11 +4,11 @@
  * Implements the pluggable PHY interface strictly over Uint8Array packet bytes:
  *   - encodeFrame(packetBytes, canvas, options?)
  *   - decodeFrame(imageData, options?) -> Uint8Array | null
- *   - detectFrame(imageData, options?) -> { mode, packetBytes, corners, gridSize, centroids, decodeMs, confidence, profile, rsCorrectedBytes, rsCodewordsFixed, rsFailed } | null
+ *   - detectFrame(imageData, options?) -> { mode, status, torn, duplicate, frameSeq, packetBytes, corners, cols, rows, gridSize, centroids, decodeMs, confidence, profile, rsCorrectedBytes, rsCodewordsFixed, rsFailed, fastPath } | null
  *
  * Pipeline:
- *   Send:    packetBytes -> RS encode (C codewords) -> round-robin interleave -> XOR whiten -> RGB cells (atomic putImageData)
- *   Receive: 3x3 center-patch avg -> BW gradient + 3x3 crosstalk unmix + YCbCr classify -> de-whiten -> de-interleave -> RS decode
+ *   Send:    packetBytes -> RS encode (C codewords) -> round-robin interleave -> XOR whiten -> RGB cells + 2-bit dual-edge B/W tear-clock (atomic putImageData)
+ *   Receive: border calibration -> tear-clock / dup early reject -> 3x3 center-patch avg -> BW gradient + 3x3 crosstalk unmix + YCbCr classify -> de-whiten -> de-interleave -> RS decode
  */
 
 import {
@@ -50,13 +50,19 @@ export const CALIBRATION_ORDER = [0, 4, 2, 1, 3, 5, 6, 7];
 const YCC_W_Y = 0.45;
 const YCC_W_C = 1.45;
 
+// Auto-incremented mod-4 frame clock emitted in top and bottom borders outside RS/whitening
+let txFrameSeq = 0;
+
 export const PROFILES = {
   safe: {
     id: 'safe',
     label: 'Safe',
+    cols: 32,
+    rows: 32,
     gridSize: 32,
     dataCells: 704,
     rawSize: 264,
+    rsWireSize: 264,
     rsCodewords: 2,
     rsN: 132,
     rsK: 108,
@@ -67,9 +73,12 @@ export const PROFILES = {
   balanced: {
     id: 'balanced',
     label: 'Balanced',
+    cols: 48,
+    rows: 48,
     gridSize: 48,
     dataCells: 1920,
     rawSize: 720,
+    rsWireSize: 720,
     rsCodewords: 3,
     rsN: 240,
     rsK: 208,
@@ -80,9 +89,12 @@ export const PROFILES = {
   dense: {
     id: 'dense',
     label: 'Dense',
+    cols: 64,
+    rows: 64,
     gridSize: 64,
     dataCells: 3648,
     rawSize: 1368,
+    rsWireSize: 1368,
     rsCodewords: 6,
     rsN: 228,
     rsK: 196,
@@ -90,7 +102,47 @@ export const PROFILES = {
     packetSize: 1176, // 6 * (228 - 32) post-RS usable bytes
     description: '64×64',
   },
+  'tall-balanced': {
+    id: 'tall-balanced',
+    label: 'Tall Balanced',
+    cols: 48,
+    rows: 80,
+    gridSize: 48,
+    dataCells: 3392,
+    rawSize: 1272,
+    rsWireSize: 1272,
+    rsCodewords: 6,
+    rsN: 212,
+    rsK: 180,
+    rsNsym: 32,
+    packetSize: 1080, // 6 * (212 - 32) post-RS usable bytes
+    description: '48×80',
+  },
+  'tall-dense': {
+    id: 'tall-dense',
+    label: 'Tall Dense',
+    cols: 64,
+    rows: 104,
+    gridSize: 64,
+    dataCells: 6128,
+    rawSize: 2298,
+    rsWireSize: 2290, // 10 * 229 uniform codewords; 8 trailing raw bytes left zeroed
+    rsCodewords: 10,
+    rsN: 229,
+    rsK: 197,
+    rsNsym: 32,
+    packetSize: 1970, // 10 * (229 - 32) post-RS usable bytes
+    description: '64×104',
+  },
 };
+
+const ALL_PROFILES = [
+  PROFILES.safe,
+  PROFILES.balanced,
+  PROFILES.dense,
+  PROFILES['tall-balanced'],
+  PROFILES['tall-dense'],
+];
 
 export const PHY_INFO = {
   id: 'rgb-grid',
@@ -101,6 +153,7 @@ export const PHY_INFO = {
   defaultProfile: 'balanced',
 };
 
+const PROFILE_BY_DIM = new Map(ALL_PROFILES.map((p) => [`${p.cols}x${p.rows}`, p]));
 const PROFILE_BY_GRID = new Map([
   [32, PROFILES.safe],
   [48, PROFILES.balanced],
@@ -152,14 +205,40 @@ function getRsScratch(spec) {
 
 function getProfileSpec(profileOrSize) {
   if (!profileOrSize) return PROFILES.balanced;
-  if (typeof profileOrSize === 'string' && PROFILES[profileOrSize]) return PROFILES[profileOrSize];
+  if (typeof profileOrSize === 'string') {
+    if (PROFILES[profileOrSize]) return PROFILES[profileOrSize];
+    if (PROFILE_BY_DIM.has(profileOrSize)) return PROFILE_BY_DIM.get(profileOrSize);
+  }
   if (typeof profileOrSize === 'number' && PROFILE_BY_GRID.has(profileOrSize)) {
     return PROFILE_BY_GRID.get(profileOrSize);
   }
-  if (typeof profileOrSize === 'object' && profileOrSize.gridSize && PROFILE_BY_GRID.has(profileOrSize.gridSize)) {
-    return PROFILE_BY_GRID.get(profileOrSize.gridSize);
+  if (typeof profileOrSize === 'object') {
+    if (profileOrSize.id && PROFILES[profileOrSize.id]) return PROFILES[profileOrSize.id];
+    if (profileOrSize.cols && profileOrSize.rows) {
+      const key = `${profileOrSize.cols}x${profileOrSize.rows}`;
+      if (PROFILE_BY_DIM.has(key)) return PROFILE_BY_DIM.get(key);
+    }
+    if (profileOrSize.gridSize && PROFILE_BY_GRID.has(profileOrSize.gridSize)) {
+      return PROFILE_BY_GRID.get(profileOrSize.gridSize);
+    }
   }
   return PROFILES.balanced;
+}
+
+function tryResolveProfileSpec(hint) {
+  if (!hint) return null;
+  if (typeof hint === 'string') {
+    if (PROFILES[hint]) return PROFILES[hint];
+    if (PROFILE_BY_DIM.has(hint)) return PROFILE_BY_DIM.get(hint);
+    return null;
+  }
+  if (typeof hint === 'number') return PROFILE_BY_GRID.get(hint) || null;
+  if (typeof hint === 'object') {
+    if (hint.id && PROFILES[hint.id]) return PROFILES[hint.id];
+    if (hint.cols && hint.rows) return PROFILE_BY_DIM.get(`${hint.cols}x${hint.rows}`) || null;
+    if (hint.gridSize) return PROFILE_BY_GRID.get(hint.gridSize) || null;
+  }
+  return null;
 }
 
 /**
@@ -174,58 +253,89 @@ export function getRawPacketSize(profile = 'balanced') {
   return getProfileSpec(profile).rawSize;
 }
 
-function isCornerZone(x, y, n) {
+function isCornerZone(x, y, cols, rows) {
   return (
     (x < CORNER_RESERVE && y < CORNER_RESERVE) ||
-    (x >= n - CORNER_RESERVE && y < CORNER_RESERVE) ||
-    (x < CORNER_RESERVE && y >= n - CORNER_RESERVE) ||
-    (x >= n - CORNER_RESERVE && y >= n - CORNER_RESERVE)
+    (x >= cols - CORNER_RESERVE && y < CORNER_RESERVE) ||
+    (x < CORNER_RESERVE && y >= rows - CORNER_RESERVE) ||
+    (x >= cols - CORNER_RESERVE && y >= rows - CORNER_RESERVE)
   );
 }
 
-function getLayout(gridSize) {
-  const cached = layoutCache.get(gridSize);
+function getLayout(colsOrSpec, maybeRows) {
+  const cols = typeof colsOrSpec === 'object' ? colsOrSpec.cols : colsOrSpec;
+  const rows = typeof colsOrSpec === 'object' ? colsOrSpec.rows : (maybeRows ?? colsOrSpec);
+  const key = `${cols}x${rows}`;
+  const cached = layoutCache.get(key);
   if (cached) return cached;
 
   const dataCoords = [];
   const calibCells = [];
   const spanStart = CORNER_RESERVE;
-  const spanEnd = gridSize - CORNER_RESERVE - 1;
-  const calibAt = (idx) => CALIBRATION_ORDER[Math.floor(idx / CALIB_SWATCH_WIDTH) % CALIBRATION_ORDER.length];
+  const spanEndX = cols - CORNER_RESERVE - 1;
+  const spanEndY = rows - CORNER_RESERVE - 1;
 
-  for (let i = spanStart; i <= spanEnd; i++) {
-    const code = calibAt(i - spanStart);
-    calibCells.push({ x: i, y: 0, code, edge: 'top' });
-    calibCells.push({ x: i, y: gridSize - 1, code, edge: 'bottom' });
-    calibCells.push({ x: 0, y: i, code, edge: 'left' });
-    calibCells.push({ x: gridSize - 1, y: i, code, edge: 'right' });
+  // Center 2-bit B/W tear-clock in top (y=0) and bottom (y=rows-1) borders, well clear of corner finders
+  const clockX0 = (cols >>> 1) - 1;
+  const clockX1 = cols >>> 1;
+  const clockCellsTop = [
+    { x: clockX0, y: 0, bit: 1 },
+    { x: clockX1, y: 0, bit: 0 },
+  ];
+  const clockCellsBottom = [
+    { x: clockX0, y: rows - 1, bit: 1 },
+    { x: clockX1, y: rows - 1, bit: 0 },
+  ];
+
+  // Use swatch width 1 on 32-col top/bottom (14 calib cells) so both K and W remain present on every border
+  const availTopBot = (cols - CORNER_RESERVE * 2) - 2;
+  const topBotSwatchWidth = availTopBot >= 16 ? CALIB_SWATCH_WIDTH : 1;
+  const calibAtTB = (idx) => CALIBRATION_ORDER[Math.floor(idx / topBotSwatchWidth) % CALIBRATION_ORDER.length];
+  const calibAtLR = (idx) => CALIBRATION_ORDER[Math.floor(idx / CALIB_SWATCH_WIDTH) % CALIBRATION_ORDER.length];
+
+  let tbIdx = 0;
+  for (let x = spanStart; x <= spanEndX; x++) {
+    if (x === clockX0 || x === clockX1) continue;
+    const code = calibAtTB(tbIdx++);
+    calibCells.push({ x, y: 0, code, edge: 'top' });
+    calibCells.push({ x, y: rows - 1, code, edge: 'bottom' });
+  }
+  for (let y = spanStart; y <= spanEndY; y++) {
+    const code = calibAtLR(y - spanStart);
+    calibCells.push({ x: 0, y, code, edge: 'left' });
+    calibCells.push({ x: cols - 1, y, code, edge: 'right' });
   }
 
-  for (let y = 0; y < gridSize; y++) {
-    for (let x = 0; x < gridSize; x++) {
-      if (isCornerZone(x, y, gridSize)) continue;
-      if (y === 0 || y === gridSize - 1 || x === 0 || x === gridSize - 1) continue;
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      if (isCornerZone(x, y, cols, rows)) continue;
+      if (y === 0 || y === rows - 1 || x === 0 || x === cols - 1) continue;
       dataCoords.push(x, y);
     }
   }
 
-  const spec = PROFILE_BY_GRID.get(gridSize);
+  const spec = PROFILE_BY_DIM.get(key);
   const layout = {
-    gridSize,
+    cols,
+    rows,
+    gridSize: cols,
     dataCells: dataCoords.length >>> 1,
     rawSize: ((dataCoords.length >>> 1) * 3) >>> 3,
     packetSize: spec.packetSize,
     dataCoords: new Uint8Array(dataCoords),
     calibCells,
+    clockCellsTop,
+    clockCellsBottom,
   };
-  layoutCache.set(gridSize, layout);
+  layoutCache.set(key, layout);
   return layout;
 }
 
-// --- Encoder (RS encode -> interleave -> whiten -> atomic ImageData render) ---
+// --- Encoder (RS encode -> interleave -> whiten -> tear-clock -> atomic ImageData render) ---
 
 let encoderImageBuf = null;
-let encoderBufSize = 0;
+let encoderBufW = 0;
+let encoderBufH = 0;
 
 function chooseProfileForBytes(byteLength, requested) {
   if (requested) return getProfileSpec(requested);
@@ -234,16 +344,20 @@ function chooseProfileForBytes(byteLength, requested) {
   return PROFILES.dense;
 }
 
-function resolveCanvasSizing(canvas, gridSize, preferredSize) {
-  const totalCells = gridSize + QUIET_ZONE_CELLS * 2;
-  const target = preferredSize || Math.max(canvas.width || 0, canvas.height || 0, 648);
-  const cellPx = Math.max(2, Math.floor(target / totalCells));
-  const pixelSize = cellPx * totalCells;
-  if (canvas.width !== pixelSize || canvas.height !== pixelSize) {
-    canvas.width = pixelSize;
-    canvas.height = pixelSize;
+function resolveCanvasSizing(canvas, cols, rows, preferredSize) {
+  const totalCols = cols + QUIET_ZONE_CELLS * 2;
+  const totalRows = rows + QUIET_ZONE_CELLS * 2;
+  const maxTotal = Math.max(totalCols, totalRows);
+  const defaultTarget = rows > cols ? 770 : 648;
+  const target = preferredSize || defaultTarget;
+  const cellPx = Math.max(2, Math.floor(target / maxTotal));
+  const pixelWidth = cellPx * totalCols;
+  const pixelHeight = cellPx * totalRows;
+  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
   }
-  return { cellPx, pixelSize, origin: QUIET_ZONE_CELLS * cellPx };
+  return { cellPx, pixelWidth, pixelHeight, origin: QUIET_ZONE_CELLS * cellPx };
 }
 
 function fillCellPixels(pixels, stride, x0, y0, cellPx, rgb) {
@@ -262,36 +376,54 @@ function fillCellPixels(pixels, stride, x0, y0, cellPx, rgb) {
   }
 }
 
-function renderSymbolGrid(symbols, canvas, gridSize, preferredSize) {
-  const layout = getLayout(gridSize);
+function renderSymbolGrid(symbols, canvas, spec, preferredSize, frameSeq = 0) {
+  const { cols, rows } = spec;
+  const layout = getLayout(cols, rows);
   const ctx = canvas.getContext('2d', { alpha: false });
-  const { cellPx, pixelSize, origin } = resolveCanvasSizing(canvas, gridSize, preferredSize);
+  const { cellPx, pixelWidth, pixelHeight, origin } = resolveCanvasSizing(canvas, cols, rows, preferredSize);
+  const seq = frameSeq & 3;
+  const bit1Color = (seq & 2) ? 7 : 0; // MSB
+  const bit0Color = (seq & 1) ? 7 : 0; // LSB
 
   if (typeof ctx.putImageData === 'function' && typeof ctx.createImageData === 'function') {
-    if (!encoderImageBuf || encoderBufSize !== pixelSize) {
-      encoderImageBuf = ctx.createImageData(pixelSize, pixelSize);
-      encoderBufSize = pixelSize;
+    if (!encoderImageBuf || encoderBufW !== pixelWidth || encoderBufH !== pixelHeight) {
+      encoderImageBuf = ctx.createImageData(pixelWidth, pixelHeight);
+      encoderBufW = pixelWidth;
+      encoderBufH = pixelHeight;
     }
     const pixels = encoderImageBuf.data;
     pixels.fill(255); // solid white quiet zone + separators + white data cells
 
-    const fOff = (gridSize - FINDER_SIZE) * cellPx;
-    drawFinderIntoPixels(pixels, pixelSize, origin, origin, cellPx, false);
-    drawFinderIntoPixels(pixels, pixelSize, origin + fOff, origin, cellPx, false);
-    drawFinderIntoPixels(pixels, pixelSize, origin + fOff, origin + fOff, cellPx, true);
-    drawFinderIntoPixels(pixels, pixelSize, origin, origin + fOff, cellPx, false);
+    const fOffX = (cols - FINDER_SIZE) * cellPx;
+    const fOffY = (rows - FINDER_SIZE) * cellPx;
+    drawFinderIntoPixels(pixels, pixelWidth, origin, origin, cellPx, false);
+    drawFinderIntoPixels(pixels, pixelWidth, origin + fOffX, origin, cellPx, false);
+    drawFinderIntoPixels(pixels, pixelWidth, origin + fOffX, origin + fOffY, cellPx, true);
+    drawFinderIntoPixels(pixels, pixelWidth, origin, origin + fOffY, cellPx, false);
 
     for (let i = 0; i < layout.calibCells.length; i++) {
       const c = layout.calibCells[i];
       if (c.code === 7) continue;
-      fillCellPixels(pixels, pixelSize, origin + c.x * cellPx, origin + c.y * cellPx, cellPx, PALETTE_RGB[c.code]);
+      fillCellPixels(pixels, pixelWidth, origin + c.x * cellPx, origin + c.y * cellPx, cellPx, PALETTE_RGB[c.code]);
     }
+
+    // Dual-edge 2-bit B/W tear-clock (top & bottom borders, outside RS & whitening)
+    const drawClock = (cells) => {
+      for (let i = 0; i < 2; i++) {
+        const cc = cells[i];
+        const code = cc.bit === 1 ? bit1Color : bit0Color;
+        if (code === 7) continue;
+        fillCellPixels(pixels, pixelWidth, origin + cc.x * cellPx, origin + cc.y * cellPx, cellPx, PALETTE_RGB[code]);
+      }
+    };
+    drawClock(layout.clockCellsTop);
+    drawClock(layout.clockCellsBottom);
 
     const coords = layout.dataCoords;
     for (let i = 0; i < layout.dataCells; i++) {
       const color = symbols[i] & 7;
       if (color === 7) continue;
-      fillCellPixels(pixels, pixelSize, origin + coords[i * 2] * cellPx, origin + coords[i * 2 + 1] * cellPx, cellPx, PALETTE_RGB[color]);
+      fillCellPixels(pixels, pixelWidth, origin + coords[i * 2] * cellPx, origin + coords[i * 2 + 1] * cellPx, cellPx, PALETTE_RGB[color]);
     }
 
     ctx.putImageData(encoderImageBuf, 0, 0);
@@ -301,8 +433,9 @@ function renderSymbolGrid(symbols, canvas, gridSize, preferredSize) {
   // Fallback for minimal mock Canvas2D environments
   ctx.imageSmoothingEnabled = false;
   ctx.fillStyle = PALETTE_CSS[7];
-  ctx.fillRect(0, 0, pixelSize, pixelSize);
-  const fOff = (gridSize - FINDER_SIZE) * cellPx;
+  ctx.fillRect(0, 0, pixelWidth, pixelHeight);
+  const fOffX = (cols - FINDER_SIZE) * cellPx;
+  const fOffY = (rows - FINDER_SIZE) * cellPx;
   const drawFinderRect = (x0, y0, hollow) => {
     ctx.fillStyle = PALETTE_CSS[0];
     ctx.fillRect(x0, y0, 7 * cellPx, 7 * cellPx);
@@ -314,15 +447,26 @@ function renderSymbolGrid(symbols, canvas, gridSize, preferredSize) {
     }
   };
   drawFinderRect(origin, origin, false);
-  drawFinderRect(origin + fOff, origin, false);
-  drawFinderRect(origin + fOff, origin + fOff, true);
-  drawFinderRect(origin, origin + fOff, false);
+  drawFinderRect(origin + fOffX, origin, false);
+  drawFinderRect(origin + fOffX, origin + fOffY, true);
+  drawFinderRect(origin, origin + fOffY, false);
 
   for (let i = 0; i < layout.calibCells.length; i++) {
     const c = layout.calibCells[i];
     ctx.fillStyle = PALETTE_CSS[c.code];
     ctx.fillRect(origin + c.x * cellPx, origin + c.y * cellPx, cellPx, cellPx);
   }
+  const drawClockFallback = (cells) => {
+    for (let i = 0; i < 2; i++) {
+      const cc = cells[i];
+      const code = cc.bit === 1 ? bit1Color : bit0Color;
+      ctx.fillStyle = PALETTE_CSS[code];
+      ctx.fillRect(origin + cc.x * cellPx, origin + cc.y * cellPx, cellPx, cellPx);
+    }
+  };
+  drawClockFallback(layout.clockCellsTop);
+  drawClockFallback(layout.clockCellsBottom);
+
   const coords = layout.dataCoords;
   for (let i = 0; i < layout.dataCells; i++) {
     const color = symbols[i] & 7;
@@ -334,7 +478,7 @@ function renderSymbolGrid(symbols, canvas, gridSize, preferredSize) {
 
 /**
  * Encodes raw packet bytes with shortened GF(256) RS-FEC, round-robin interleaving,
- * deterministic XOR whitening, and atomic 8-color RGB grid rendering.
+ * deterministic XOR whitening, dual-edge 2-bit B/W tear-clock, and atomic 8-color rendering.
  */
 export function encodeFrame(packetBytes, canvas, options = {}) {
   if (!(packetBytes instanceof Uint8Array)) {
@@ -347,12 +491,13 @@ export function encodeFrame(packetBytes, canvas, options = {}) {
     );
   }
 
-  const layout = getLayout(spec.gridSize);
+  const layout = getLayout(spec);
   const sc = getRsScratch(spec);
   const { padded, cwOut, wire, symbols } = sc;
 
   padded.fill(0);
   padded.set(packetBytes, 0);
+  wire.fill(0);
 
   // RS encode each shortened codeword and round-robin interleave across the grid
   const { rsCodewords: C, rsN: n, rsK: k, rsNsym: nsym } = spec;
@@ -378,20 +523,31 @@ export function encodeFrame(packetBytes, canvas, options = {}) {
     symbols[i] = val;
   }
 
-  renderSymbolGrid(symbols, canvas, spec.gridSize, options.canvasSize);
-  const totalCells = spec.gridSize + QUIET_ZONE_CELLS * 2;
+  const frameSeq = options.frameSeq != null ? (options.frameSeq & 3) : (txFrameSeq & 3);
+  if (options.frameSeq == null) {
+    txFrameSeq = (txFrameSeq + 1) & 3;
+  }
+
+  renderSymbolGrid(symbols, canvas, spec, options.canvasSize, frameSeq);
+  const totalCols = spec.cols + QUIET_ZONE_CELLS * 2;
   return {
-    gridSize: spec.gridSize,
+    profile: spec.id,
+    cols: spec.cols,
+    rows: spec.rows,
+    gridSize: spec.cols,
     packetSize: spec.packetSize,
     rawPacketSize: spec.rawSize,
-    cellPx: Math.floor(canvas.width / totalCells),
-    pixelSize: canvas.width,
+    frameSeq,
+    cellPx: Math.floor(canvas.width / totalCols),
+    pixelWidth: canvas.width,
+    pixelHeight: canvas.height,
+    pixelSize: Math.max(canvas.width, canvas.height),
   };
 }
 
 export function renderPreviewFrame(canvas, profile = 'balanced', canvasSize) {
   const spec = getProfileSpec(profile);
-  const layout = getLayout(spec.gridSize);
+  const layout = getLayout(spec);
   const symbols = new Uint8Array(layout.dataCells);
   const coords = layout.dataCoords;
   for (let i = 0; i < layout.dataCells; i++) {
@@ -399,81 +555,115 @@ export function renderPreviewFrame(canvas, profile = 'balanced', canvasSize) {
     const y = coords[i * 2 + 1];
     symbols[i] = (x * 3 + y * 5 + ((x ^ y) & 3)) & 7;
   }
-  renderSymbolGrid(symbols, canvas, spec.gridSize, canvasSize);
+  renderSymbolGrid(symbols, canvas, spec, canvasSize, 0);
 }
 
-// --- Auto Grid-Size Detection & Color Calibration ---
+// --- Auto Profile Detection (2D perspective-invariant U/V finder ratios) & Color Calibration ---
 
-function measureFinderWidthNorm(Hunit, data, srcW, srcH) {
-  const rays = [
+function measureAxisHalfWidth(ray, Hunit, data, srcW, srcH) {
+  const { ox, oy, dx, dy } = ray;
+  let minLum = 255;
+  let maxLum = 0;
+  const step = 0.0015;
+  const samples = [];
+  for (let t = 0; t <= 0.24; t += step) {
+    const pt = projectPoint(Hunit, ox + dx * t, oy + dy * t);
+    if (!pt) continue;
+    const lum = sampleGrayBilinear(data, srcW, srcH, pt.x, pt.y);
+    samples.push({ t, lum });
+    if (lum < minLum) minLum = lum;
+    if (lum > maxLum) maxLum = lum;
+  }
+  if (maxLum - minLum < 30 || samples.length < 24) return null;
+  const thresh = (minLum + maxLum) * 0.5;
+
+  let sawCavity = false;
+  let darkStart = null;
+  let darkEnd = null;
+  for (let i = 1; i < samples.length; i++) {
+    const { t, lum } = samples[i];
+    const prev = samples[i - 1];
+    if (!sawCavity) {
+      if (lum >= thresh && t >= 0.005) sawCavity = true;
+    } else if (darkStart === null) {
+      if (lum < thresh) darkStart = t;
+    } else if (lum >= thresh) {
+      const denom = lum - prev.lum;
+      darkEnd = Math.abs(denom) > 1e-4
+        ? prev.t + (t - prev.t) * ((thresh - prev.lum) / denom)
+        : t;
+      break;
+    }
+  }
+  if (darkStart !== null && darkEnd !== null && darkEnd > darkStart) {
+    return darkEnd;
+  }
+  return null;
+}
+
+function measureFinderWidthsNorm(Hunit, data, srcW, srcH) {
+  const uRays = [
     { ox: 0, oy: 0, dx: 1, dy: 0 },
-    { ox: 0, oy: 0, dx: 0, dy: 1 },
     { ox: 1, oy: 0, dx: -1, dy: 0 },
-    { ox: 1, oy: 0, dx: 0, dy: 1 },
     { ox: 1, oy: 1, dx: -1, dy: 0 },
-    { ox: 1, oy: 1, dx: 0, dy: -1 },
     { ox: 0, oy: 1, dx: 1, dy: 0 },
+  ];
+  const vRays = [
+    { ox: 0, oy: 0, dx: 0, dy: 1 },
+    { ox: 1, oy: 0, dx: 0, dy: 1 },
+    { ox: 1, oy: 1, dx: 0, dy: -1 },
     { ox: 0, oy: 1, dx: 0, dy: -1 },
   ];
 
-  const halfWidths = [];
-  for (let r = 0; r < rays.length; r++) {
-    const { ox, oy, dx, dy } = rays[r];
-    let minLum = 255;
-    let maxLum = 0;
-    const samples = [];
-    for (let t = 0; t <= 0.24; t += 0.0025) {
-      const pt = projectPoint(Hunit, ox + dx * t, oy + dy * t);
-      if (!pt) continue;
-      const lum = sampleGrayBilinear(data, srcW, srcH, pt.x, pt.y);
-      samples.push({ t, lum });
-      if (lum < minLum) minLum = lum;
-      if (lum > maxLum) maxLum = lum;
-    }
-    if (maxLum - minLum < 30 || samples.length < 20) continue;
-    const thresh = (minLum + maxLum) * 0.5;
-
-    let sawCavity = false;
-    let darkStart = null;
-    let darkEnd = null;
-    for (let i = 0; i < samples.length; i++) {
-      const { t, lum } = samples[i];
-      if (!sawCavity) {
-        if (lum >= thresh && t >= 0.005) sawCavity = true;
-      } else if (darkStart === null) {
-        if (lum < thresh) darkStart = t;
-      } else if (lum >= thresh) {
-        darkEnd = t;
-        break;
-      }
-    }
-    if (darkStart !== null && darkEnd !== null && darkEnd > darkStart) {
-      halfWidths.push(darkEnd);
-    }
+  const uHalf = [];
+  const vHalf = [];
+  for (let i = 0; i < 4; i++) {
+    const u = measureAxisHalfWidth(uRays[i], Hunit, data, srcW, srcH);
+    if (u !== null) uHalf.push(u);
+    const v = measureAxisHalfWidth(vRays[i], Hunit, data, srcW, srcH);
+    if (v !== null) vHalf.push(v);
   }
 
-  if (halfWidths.length < 3) return null;
-  halfWidths.sort((a, b) => a - b);
-  return halfWidths[halfWidths.length >>> 1] * 2;
+  const median2 = (arr) => {
+    if (arr.length < 2) return null;
+    arr.sort((a, b) => a - b);
+    return arr[arr.length >>> 1] * 2;
+  };
+  return {
+    wNormU: median2(uHalf),
+    wNormV: median2(vHalf),
+  };
 }
 
-function inferGridSizeOrder(measuredFinderWidthNorm, requestedGridSize, gridSizeHint) {
-  const sizes = [32, 48, 64];
-  if (requestedGridSize && PROFILE_BY_GRID.has(requestedGridSize)) {
-    return [requestedGridSize];
-  }
+function inferProfileOrder(widths, requestedProfile, gridSizeHint) {
+  const explicit = tryResolveProfileSpec(requestedProfile);
+  if (explicit) return [explicit];
+
+  const { wNormU, wNormV } = widths;
+  const uValid = wNormU != null && wNormU > 0.04 && wNormU < 0.45;
+  const vValid = wNormV != null && wNormV > 0.04 && wNormV < 0.45;
+
   let order;
-  if (measuredFinderWidthNorm == null || measuredFinderWidthNorm <= 0.05 || measuredFinderWidthNorm >= 0.45) {
-    order = [48, 32, 64];
+  if (!uValid && !vValid) {
+    order = [PROFILES.balanced, PROFILES.safe, PROFILES.dense, PROFILES['tall-balanced'], PROFILES['tall-dense']];
   } else {
-    order = sizes
-      .map((n) => ({ n, err: Math.abs(measuredFinderWidthNorm - FINDER_SIZE / (n - FINDER_SIZE)) }))
+    order = ALL_PROFILES
+      .map((spec) => {
+        const tu = FINDER_SIZE / (spec.cols - FINDER_SIZE);
+        const tv = FINDER_SIZE / (spec.rows - FINDER_SIZE);
+        const err = (uValid && vValid)
+          ? Math.hypot(wNormU - tu, wNormV - tv)
+          : Math.abs((uValid ? wNormU - tu : wNormV - tv));
+        return { spec, err };
+      })
       .sort((a, b) => a.err - b.err)
-      .filter((entry) => entry.err < 0.065)
-      .map((entry) => entry.n);
+      .filter((entry) => entry.err < 0.085)
+      .map((entry) => entry.spec);
   }
-  if (gridSizeHint && PROFILE_BY_GRID.has(gridSizeHint)) {
-    order = [gridSizeHint, ...order.filter((n) => n !== gridSizeHint)];
+
+  const hintSpec = tryResolveProfileSpec(gridSizeHint);
+  if (hintSpec) {
+    order = [hintSpec, ...order.filter((p) => p.id !== hintSpec.id)];
   }
   return order;
 }
@@ -655,18 +845,41 @@ function estimateLocalBW(edgeSamples, fallbackK, fallbackW) {
   };
 }
 
-function decodeWithGridSize(Hunit, gridSize, imageData) {
-  const { width: srcW, height: srcH, data } = imageData;
-  const spec = PROFILE_BY_GRID.get(gridSize);
-  const layout = getLayout(gridSize);
+function rgbLum(rgb) {
+  return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+}
 
-  const span = gridSize - FINDER_SIZE;
+function readEdgeClockSeq(clockCells, edgeKW, globalK, globalW, H, data, srcW, srcH, multiSample) {
+  const kLumLocal = edgeKW.k.length > 0 ? rgbLum(trimmedMeanRgb(edgeKW.k)) : rgbLum(globalK);
+  const wLumLocal = edgeKW.w.length > 0 ? rgbLum(trimmedMeanRgb(edgeKW.w)) : rgbLum(globalW);
+  const useLocal = (wLumLocal - kLumLocal) >= 25;
+  const thresh = useLocal
+    ? (kLumLocal + wLumLocal) * 0.5
+    : (rgbLum(globalK) + rgbLum(globalW)) * 0.5;
+
+  const rgb = [0, 0, 0];
+  let seq = 0;
+  for (let i = 0; i < 2; i++) {
+    const cc = clockCells[i];
+    if (!sampleCellPatchRgb(H, data, srcW, srcH, cc.x, cc.y, multiSample, rgb)) return null;
+    if (rgbLum(rgb) >= thresh) seq |= (1 << cc.bit);
+  }
+  return seq;
+}
+
+function decodeWithProfile(Hunit, spec, imageData, options = {}) {
+  const { width: srcW, height: srcH, data } = imageData;
+  const { cols, rows } = spec;
+  const layout = getLayout(spec);
+
+  const spanX = cols - FINDER_SIZE;
+  const spanY = rows - FINDER_SIZE;
   const halfF = FINDER_SIZE * 0.5;
   const outerCorners = [
-    { x: -halfF / span, y: -halfF / span },
-    { x: (gridSize - halfF) / span, y: -halfF / span },
-    { x: (gridSize - halfF) / span, y: (gridSize - halfF) / span },
-    { x: -halfF / span, y: (gridSize - halfF) / span },
+    { x: -halfF / spanX, y: -halfF / spanY },
+    { x: (cols - halfF) / spanX, y: -halfF / spanY },
+    { x: (cols - halfF) / spanX, y: (rows - halfF) / spanY },
+    { x: -halfF / spanX, y: (rows - halfF) / spanY },
   ].map((p) => projectPoint(Hunit, p.x, p.y));
 
   if (outerCorners.some((p) => !p) || !cornersWithinBounds(outerCorners, srcW, srcH, 0.08)) {
@@ -674,13 +887,14 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
   }
 
   const H = computeHomography(
-    [{ x: 0, y: 0 }, { x: gridSize, y: 0 }, { x: gridSize, y: gridSize }, { x: 0, y: gridSize }],
+    [{ x: 0, y: 0 }, { x: cols, y: 0 }, { x: cols, y: rows }, { x: 0, y: rows }],
     outerCorners,
   );
   if (!H) return null;
 
-  const approxSpanPx = Math.hypot(outerCorners[1].x - outerCorners[0].x, outerCorners[1].y - outerCorners[0].y);
-  const multiSample = (approxSpanPx / gridSize) >= 2.5;
+  const approxSpanX = Math.hypot(outerCorners[1].x - outerCorners[0].x, outerCorners[1].y - outerCorners[0].y);
+  const approxSpanY = Math.hypot(outerCorners[3].x - outerCorners[0].x, outerCorners[3].y - outerCorners[0].y);
+  const multiSample = Math.min(approxSpanX / cols, approxSpanY / rows) >= 2.5;
 
   const colorSamples = [[], [], [], [], [], [], [], []];
   const calibRecords = [];
@@ -710,6 +924,13 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
     }
   }
 
+  const centroids = rawCentroids.map(([r, g, b]) => [
+    Math.max(0, Math.min(255, Math.round(r))),
+    Math.max(0, Math.min(255, Math.round(g))),
+    Math.max(0, Math.min(255, Math.round(b))),
+  ]);
+
+  // Verify R/G/B dominance on calibration strip before accepting tear-clock or sampling data grid
   const getBW = estimateLocalBW(edgeSamples, rawCentroids[0], rawCentroids[7]);
   const normSamples = [[], [], [], [], [], [], [], []];
   const kLocal = [0, 0, 0];
@@ -717,7 +938,7 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
 
   for (let i = 0; i < calibRecords.length; i++) {
     const rec = calibRecords[i];
-    getBW((rec.x + 0.5) / gridSize, (rec.y + 0.5) / gridSize, kLocal, wLocal);
+    getBW((rec.x + 0.5) / cols, (rec.y + 0.5) / rows, kLocal, wLocal);
     normSamples[rec.code].push([
       (rec.rgb[0] - kLocal[0]) / Math.max(15, wLocal[0] - kLocal[0]),
       (rec.rgb[1] - kLocal[1]) / Math.max(15, wLocal[1] - kLocal[1]),
@@ -732,6 +953,67 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
   if (!(cR[0] > cR[1] + 0.14 && cR[0] > cR[2] + 0.14)) return null;
   if (!(cG[1] > cG[0] + 0.14 && cG[1] > cG[2] + 0.14)) return null;
   if (!(cB[2] > cB[0] + 0.14 && cB[2] > cB[1] + 0.14)) return null;
+
+  // Dual-edge 2-bit B/W tear-clock early reject BEFORE sampling data cells or running RS
+  const topSeq = readEdgeClockSeq(
+    layout.clockCellsTop, edgeSamples.top, rawCentroids[0], rawCentroids[7], H, data, srcW, srcH, multiSample,
+  );
+  const bottomSeq = readEdgeClockSeq(
+    layout.clockCellsBottom, edgeSamples.bottom, rawCentroids[0], rawCentroids[7], H, data, srcW, srcH, multiSample,
+  );
+  if (topSeq === null || bottomSeq === null) return null;
+
+  if (topSeq !== bottomSeq) {
+    return {
+      mode: 'rgb-grid',
+      status: 'torn',
+      torn: true,
+      duplicate: false,
+      topSeq,
+      bottomSeq,
+      frameSeq: null,
+      packetBytes: null,
+      corners: outerCorners,
+      cols,
+      rows,
+      gridSize: cols,
+      profile: spec.id,
+      centroids,
+      confidence: 0,
+      rsCorrectedBytes: 0,
+      rsCodewordsFixed: 0,
+      rsFailed: false,
+    };
+  }
+
+  const maxDupAgeMs = options.dupWindowMs ?? 250;
+  if (
+    !options.ignoreDuplicate &&
+    options.lastSuccessSeq != null &&
+    topSeq === (options.lastSuccessSeq & 3) &&
+    (options.lastSuccessAgeMs ?? 0) < maxDupAgeMs
+  ) {
+    return {
+      mode: 'rgb-grid',
+      status: 'duplicate',
+      torn: false,
+      duplicate: true,
+      topSeq,
+      bottomSeq,
+      frameSeq: topSeq,
+      packetBytes: null,
+      corners: outerCorners,
+      cols,
+      rows,
+      gridSize: cols,
+      profile: spec.id,
+      centroids,
+      confidence: 0,
+      rsCorrectedBytes: 0,
+      rsCodewordsFixed: 0,
+      rsFailed: false,
+    };
+  }
 
   // Build 3x3 least-squares crosstalk unmixing matrix + YCbCr centroid table
   const unmix = fitUnmixMatrix(normCentroids);
@@ -768,7 +1050,7 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
     const gy = coords[i * 2 + 1];
     if (!sampleCellPatchRgb(H, data, srcW, srcH, gx, gy, multiSample, rgb)) return null;
 
-    getBW((gx + 0.5) / gridSize, (gy + 0.5) / gridSize, kLocal, wLocal);
+    getBW((gx + 0.5) / cols, (gy + 0.5) / rows, kLocal, wLocal);
     const nr = (rgb[0] - kLocal[0]) / Math.max(15, wLocal[0] - kLocal[0]);
     const ng = (rgb[1] - kLocal[1]) / Math.max(15, wLocal[1] - kLocal[1]);
     const nb = (rgb[2] - kLocal[2]) / Math.max(15, wLocal[2] - kLocal[2]);
@@ -822,7 +1104,7 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
   // Undo deterministic whitening mask
   xorWithMaskInPlace(wire);
 
-  // De-interleave & RS decode all shortened codewords
+  // De-interleave & RS decode all shortened codewords (ignores trailing spare bytes on tall-dense)
   const { rsCodewords: C, rsN: n, rsK: k, rsNsym: nsym, packetSize } = spec;
   const packetBytes = new Uint8Array(packetSize);
   let rsCorrectedBytes = 0;
@@ -844,17 +1126,19 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
     }
   }
 
-  const centroids = rawCentroids.map(([r, g, b]) => [
-    Math.max(0, Math.min(255, Math.round(r))),
-    Math.max(0, Math.min(255, Math.round(g))),
-    Math.max(0, Math.min(255, Math.round(b))),
-  ]);
-
   return {
     mode: 'rgb-grid',
+    status: rsFailed ? 'rs_failed' : 'ok',
+    torn: false,
+    duplicate: false,
+    topSeq,
+    bottomSeq,
+    frameSeq: topSeq,
     packetBytes: rsFailed ? null : packetBytes,
     corners: outerCorners,
-    gridSize,
+    cols,
+    rows,
+    gridSize: cols,
     profile: spec.id,
     centroids,
     confidence: totalMargin / layout.dataCells,
@@ -869,20 +1153,21 @@ export function detectFrame(imageData, options = {}) {
   const quad = options.preDetectedQuad ?? findFiducialQuad(imageData, {
     expectedMode: 'rgb-grid',
     maxDim: options.maxDim ?? 560,
+    prevQuad: options.prevQuad ?? null,
   });
   if (!quad || quad.mode !== 'rgb-grid') return null;
 
   const { width: srcW, height: srcH, data } = imageData;
-  const measuredFinderNorm = measureFinderWidthNorm(quad.Hunit, data, srcW, srcH);
-  const gridCandidates = inferGridSizeOrder(measuredFinderNorm, options.gridSize, options.gridSizeHint);
+  const measuredWidths = measureFinderWidthsNorm(quad.Hunit, data, srcW, srcH);
+  const candidates = inferProfileOrder(measuredWidths, options.profile ?? options.gridSize, options.gridSizeHint);
 
   let lastRsFail = null;
-  for (let i = 0; i < gridCandidates.length; i++) {
-    const decoded = decodeWithGridSize(quad.Hunit, gridCandidates[i], imageData);
+  for (let i = 0; i < candidates.length; i++) {
+    const decoded = decodeWithProfile(quad.Hunit, candidates[i], imageData, options);
     if (decoded) {
-      if (!decoded.rsFailed) {
+      if (decoded.status === 'torn' || decoded.status === 'duplicate' || !decoded.rsFailed) {
         const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        return { ...decoded, decodeMs: t1 - t0 };
+        return { ...decoded, fastPath: Boolean(quad.fastPath), decodeMs: t1 - t0 };
       }
       lastRsFail = decoded;
     }
@@ -894,21 +1179,31 @@ export function detectFrame(imageData, options = {}) {
       return {
         ...lastRsFail,
         packetBytes: null,
-        gridSize: options.gridSizeHint ?? lastRsFail.gridSize,
+        fastPath: Boolean(quad.fastPath),
         decodeMs: t1 - t0,
       };
     }
+    const fallbackSpec = tryResolveProfileSpec(options.gridSizeHint) ?? candidates[0] ?? null;
     return {
       mode: 'rgb-grid',
+      status: 'sync',
+      torn: false,
+      duplicate: false,
+      topSeq: null,
+      bottomSeq: null,
+      frameSeq: null,
       packetBytes: null,
       corners: quad.refinedCenters,
-      gridSize: options.gridSizeHint ?? gridCandidates[0] ?? null,
-      profile: null,
+      cols: fallbackSpec ? fallbackSpec.cols : null,
+      rows: fallbackSpec ? fallbackSpec.rows : null,
+      gridSize: fallbackSpec ? fallbackSpec.cols : null,
+      profile: fallbackSpec ? fallbackSpec.id : null,
       centroids: null,
       confidence: 0,
       rsCorrectedBytes: 0,
       rsCodewordsFixed: 0,
       rsFailed: false,
+      fastPath: Boolean(quad.fastPath),
       decodeMs: t1 - t0,
     };
   }

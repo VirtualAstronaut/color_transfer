@@ -96,7 +96,7 @@
 
               <div class="setting-block" id="density-block">
                 <span class="control-label">Grid Density</span>
-                <div class="segmented seg-3" role="group" aria-label="Grid density">
+                <div class="segmented seg-5" role="group" aria-label="Grid density">
                   <button class="seg-btn" type="button" data-profile="safe">
                     <span class="seg-title">Safe</span>
                     <span class="seg-sub mono">32×32</span>
@@ -109,6 +109,14 @@
                     <span class="seg-title">Dense</span>
                     <span class="seg-sub mono">64×64</span>
                   </button>
+                  <button class="seg-btn" type="button" data-profile="tall-balanced">
+                    <span class="seg-title">Tall Balanced</span>
+                    <span class="seg-sub mono">48×80</span>
+                  </button>
+                  <button class="seg-btn" type="button" data-profile="tall-dense">
+                    <span class="seg-title">Tall Dense</span>
+                    <span class="seg-sub mono">64×104</span>
+                  </button>
                 </div>
               </div>
 
@@ -117,7 +125,7 @@
                   <label class="control-label" for="fps-slider">Frame Rate</label>
                   <span class="control-value mono" id="fps-readout">10 FPS</span>
                 </div>
-                <input id="fps-slider" class="slider" type="range" min="4" max="20" step="1" value="10">
+                <input id="fps-slider" class="slider" type="range" min="4" max="24" step="1" value="10">
               </div>
 
               <label class="toggle-row" for="gzip-toggle">

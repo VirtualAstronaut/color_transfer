@@ -456,6 +456,7 @@ function findFinderCandidates(work) {
       bw: c.bw,
       bh: c.bh,
       area: c.area,
+      fillRatio,
       contrast,
       kind,
       predicted: false,
@@ -542,7 +543,7 @@ function validateAndOrderQuad(four, expectedMode, dw, dh) {
   const minSideLen = Math.min(...sides);
   const maxSideLen = Math.max(...sides);
   if (minSideLen < maxSize * 1.8) return null;
-  if (maxSideLen / minSideLen > 2.3) return null;
+  if (maxSideLen / minSideLen > 2.9) return null;
 
   const oppA = Math.max(sides[0], sides[2]) / Math.min(sides[0], sides[2]);
   const oppB = Math.max(sides[1], sides[3]) / Math.min(sides[1], sides[3]);
@@ -650,14 +651,19 @@ function tryPredictMissingCorner(anchors, missingKind, work) {
   return results;
 }
 
+function candidateRank(c) {
+  const ringWeight = (c.fillRatio >= 0.34 && c.fillRatio <= 0.62) ? 1.25 : 0.75;
+  return c.contrast * ringWeight;
+}
+
 function selectBestQuad(candidates, work, expectedMode) {
   const solids = candidates
     .filter((c) => c.kind === 'solid')
-    .sort((a, b) => b.area - a.area)
+    .sort((a, b) => candidateRank(b) - candidateRank(a))
     .slice(0, 12);
   const hollows = candidates
     .filter((c) => c.kind === 'hollow')
-    .sort((a, b) => b.area - a.area)
+    .sort((a, b) => candidateRank(b) - candidateRank(a))
     .slice(0, 12);
 
   let best = null;
@@ -670,7 +676,7 @@ function selectBestQuad(candidates, work, expectedMode) {
   // Exact 4-finder matches for RGB Grid (3 solid + 1 hollow)
   if (expectedMode === 'auto' || expectedMode === 'rgb-grid') {
     if (solids.length >= 3 && hollows.length >= 1) {
-      for (let h = 0; h < Math.min(8, hollows.length); h++) {
+      for (let h = 0; h < hollows.length; h++) {
         for (let i = 0; i < solids.length; i++) {
           for (let j = i + 1; j < solids.length; j++) {
             for (let k = j + 1; k < solids.length; k++) {
@@ -685,7 +691,7 @@ function selectBestQuad(candidates, work, expectedMode) {
   // Exact 4-finder matches for 2D OFDM (1 solid + 3 hollow)
   if (expectedMode === 'auto' || expectedMode === 'ofdm-2d') {
     if (hollows.length >= 3 && solids.length >= 1) {
-      for (let s = 0; s < Math.min(8, solids.length); s++) {
+      for (let s = 0; s < solids.length; s++) {
         for (let i = 0; i < hollows.length; i++) {
           for (let j = i + 1; j < hollows.length; j++) {
             for (let k = j + 1; k < hollows.length; k++) {
@@ -734,7 +740,7 @@ function unitVec(ax, ay, bx, by) {
   return { x: dx / len, y: dy / len };
 }
 
-function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, dirU, dirV) {
+function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, dirU, dirV, outMeta = null) {
   let x = cx;
   let y = cy;
   const maxR = Math.max(8, approxOuterPx * 0.95);
@@ -781,6 +787,9 @@ function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, d
     return { inner: innerSum / count, outer: outerSum / count };
   };
 
+  let allEdgesValid = false;
+  let measuredOuterPx = approxOuterPx;
+
   for (let iter = 0; iter < 3; iter++) {
     let minLum = 255;
     let maxLum = 0;
@@ -794,7 +803,10 @@ function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, d
       if (lu > maxLum) maxLum = lu;
       if (lv > maxLum) maxLum = lv;
     }
-    if (maxLum - minLum < 25) break;
+    if (maxLum - minLum < 25) {
+      allEdgesValid = false;
+      break;
+    }
     const thresh = (minLum + maxLum) * 0.5;
 
     const uNeg = traceOuterEdge(-dirU.x, -dirU.y, dirV.x, dirV.y, thresh);
@@ -802,13 +814,20 @@ function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, d
     const vNeg = traceOuterEdge(-dirV.x, -dirV.y, dirU.x, dirU.y, thresh);
     const vPos = traceOuterEdge(dirV.x, dirV.y, dirU.x, dirU.y, thresh);
 
+    const uOk = Boolean(uNeg && uPos && uNeg.outer + uPos.outer <= approxOuterPx * 1.6);
+    const vOk = Boolean(vNeg && vPos && vNeg.outer + vPos.outer <= approxOuterPx * 1.6);
+    allEdgesValid = uOk && vOk;
+    if (allEdgesValid) {
+      measuredOuterPx = ((uNeg.outer + uPos.outer) + (vNeg.outer + vPos.outer)) * 0.5;
+    }
+
     let shiftU = 0;
     let shiftV = 0;
-    if (uNeg && uPos && uNeg.outer + uPos.outer <= approxOuterPx * 1.6) {
+    if (uOk) {
       const midU = ((uPos.inner + uPos.outer) - (uNeg.inner + uNeg.outer)) * 0.25;
       if (Math.abs(midU) < approxOuterPx * 0.35) shiftU = midU;
     }
-    if (vNeg && vPos && vNeg.outer + vPos.outer <= approxOuterPx * 1.6) {
+    if (vOk) {
       const midV = ((vPos.inner + vPos.outer) - (vNeg.inner + vNeg.outer)) * 0.25;
       if (Math.abs(midV) < approxOuterPx * 0.35) shiftV = midV;
     }
@@ -817,7 +836,182 @@ function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, d
     y += dirU.y * shiftU + dirV.y * shiftV;
     if (Math.abs(shiftU) < 0.04 && Math.abs(shiftV) < 0.04) break;
   }
+
+  if (outMeta) {
+    outMeta.allEdgesValid = allEdgesValid;
+    outMeta.outerPx = measuredOuterPx;
+  }
   return { x, y };
+}
+
+// Fast dark-outer-ring / white-cavity / solid-or-hollow-center signature check in full-res pixels
+const CAVITY_RING_OFFSETS = [
+  [0.286, 0], [-0.286, 0], [0, 0.286], [0, -0.286],
+  [0.25, 0.25], [-0.25, 0.25], [-0.25, -0.25], [0.25, -0.25],
+];
+const OUTER_RING_OFFSETS = [
+  [0.429, 0], [-0.429, 0], [0, 0.429], [0, -0.429],
+  [0.415, 0.415], [-0.415, 0.415], [-0.415, -0.415], [0.415, -0.415],
+];
+const CENTER_OFFSETS = [
+  [0, 0], [0.07, 0], [-0.07, 0], [0, 0.07], [0, -0.07],
+];
+
+function verifyFinderSignature(data, srcW, srcH, cx, cy, outerPx, dirU, dirV, expectHollow) {
+  let cavSum = 0;
+  let outSum = 0;
+  const cavLums = new Float32Array(8);
+  const outLums = new Float32Array(8);
+
+  for (let i = 0; i < 8; i++) {
+    const cu = CAVITY_RING_OFFSETS[i][0] * outerPx;
+    const cv = CAVITY_RING_OFFSETS[i][1] * outerPx;
+    const lc = sampleGrayBilinear(data, srcW, srcH, cx + dirU.x * cu + dirV.x * cv, cy + dirU.y * cu + dirV.y * cv);
+    cavLums[i] = lc;
+    cavSum += lc;
+
+    const ou = OUTER_RING_OFFSETS[i][0] * outerPx;
+    const ov = OUTER_RING_OFFSETS[i][1] * outerPx;
+    const lo = sampleGrayBilinear(data, srcW, srcH, cx + dirU.x * ou + dirV.x * ov, cy + dirU.y * ou + dirV.y * ov);
+    outLums[i] = lo;
+    outSum += lo;
+  }
+
+  const meanCav = cavSum * 0.125;
+  const meanOut = outSum * 0.125;
+  const ringContrast = meanCav - meanOut;
+  if (ringContrast < 24) return false;
+
+  let cavOk = 0;
+  let outOk = 0;
+  for (let i = 0; i < 8; i++) {
+    if (cavLums[i] > meanOut + ringContrast * 0.35) cavOk++;
+    if (outLums[i] < meanCav - ringContrast * 0.35) outOk++;
+  }
+  if (cavOk < 7 || outOk < 7) return false;
+
+  let ctrSum = 0;
+  for (let i = 0; i < 5; i++) {
+    const su = CENTER_OFFSETS[i][0] * outerPx;
+    const sv = CENTER_OFFSETS[i][1] * outerPx;
+    ctrSum += sampleGrayBilinear(data, srcW, srcH, cx + dirU.x * su + dirV.x * sv, cy + dirU.y * su + dirV.y * sv);
+  }
+  const meanCtr = ctrSum * 0.2;
+
+  if (expectHollow) {
+    return (meanCtr - meanOut) > ringContrast * 0.48 && meanCtr > meanCav - ringContrast * 0.45;
+  }
+  return (meanCav - meanCtr) > ringContrast * 0.48;
+}
+
+function cornerAngleXY(prev, curr, next) {
+  const ax = prev.x - curr.x;
+  const ay = prev.y - curr.y;
+  const bx = next.x - curr.x;
+  const by = next.y - curr.y;
+  const la = Math.hypot(ax, ay);
+  const lb = Math.hypot(bx, by);
+  if (la < 1e-4 || lb < 1e-4) return 0;
+  const cos = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb)));
+  return Math.acos(cos) * (180 / Math.PI);
+}
+
+function tryRelockPrevQuad(imageData, prevQuad, expectedMode) {
+  if (!prevQuad || prevQuad.hasPredicted) return null;
+  if (!Array.isArray(prevQuad.refinedCenters) || prevQuad.refinedCenters.length !== 4) return null;
+  if (!Array.isArray(prevQuad.approxOuterPxs) || prevQuad.approxOuterPxs.length !== 4) return null;
+  const { width: srcW, height: srcH, data } = imageData;
+  if (prevQuad.srcW !== srcW || prevQuad.srcH !== srcH) return null;
+
+  const mode = prevQuad.mode;
+  if (mode !== 'rgb-grid' && mode !== 'ofdm-2d') return null;
+  if (expectedMode !== 'auto' && expectedMode !== mode) return null;
+
+  const isHollow = mode === 'rgb-grid'
+    ? [false, false, true, false]
+    : [false, true, true, true];
+
+  const prevPts = prevQuad.refinedCenters;
+  const refinedCenters = new Array(4);
+  const nextOuterPxs = new Array(4);
+  const meta = { allEdgesValid: false, outerPx: 0 };
+
+  let minOuter = Infinity;
+  let maxOuter = 0;
+
+  for (let i = 0; i < 4; i++) {
+    const pt = prevPts[i];
+    const approxOuterPx = prevQuad.approxOuterPxs[i];
+    if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y) || !Number.isFinite(approxOuterPx)) return null;
+    if (approxOuterPx < 6 || approxOuterPx > Math.min(srcW, srcH) * 0.5) return null;
+
+    const prev = prevPts[(i + 3) % 4];
+    const next = prevPts[(i + 1) % 4];
+    const dirU = (i === 0 || i === 2)
+      ? unitVec(pt.x, pt.y, next.x, next.y)
+      : unitVec(pt.x, pt.y, prev.x, prev.y);
+    const dirV = (i === 0 || i === 2)
+      ? unitVec(pt.x, pt.y, prev.x, prev.y)
+      : unitVec(pt.x, pt.y, next.x, next.y);
+
+    const refined = refineFinderCenter(data, srcW, srcH, pt.x, pt.y, approxOuterPx, isHollow[i], dirU, dirV, meta);
+    if (!meta.allEdgesValid) return null;
+    if (Math.hypot(refined.x - pt.x, refined.y - pt.y) > approxOuterPx * 0.9) return null;
+    if (meta.outerPx < approxOuterPx * 0.65 || meta.outerPx > approxOuterPx * 1.35) return null;
+
+    if (!verifyFinderSignature(data, srcW, srcH, refined.x, refined.y, meta.outerPx, dirU, dirV, isHollow[i])) {
+      return null;
+    }
+
+    refinedCenters[i] = refined;
+    // Blend outerPx gently so scale tracks smooth camera approach/retreat without jitter
+    nextOuterPxs[i] = approxOuterPx * 0.5 + meta.outerPx * 0.5;
+    if (meta.outerPx < minOuter) minOuter = meta.outerPx;
+    if (meta.outerPx > maxOuter) maxOuter = meta.outerPx;
+  }
+
+  if (maxOuter / Math.max(1e-3, minOuter) > 2.2) return null;
+  if (!cornersWithinBounds(refinedCenters, srcW, srcH, 0.01) || !isConvexRefinedQuad(refinedCenters)) {
+    return null;
+  }
+
+  const sides = new Array(4);
+  for (let i = 0; i < 4; i++) {
+    const p0 = refinedCenters[i];
+    const p1 = refinedCenters[(i + 1) % 4];
+    const ang = cornerAngleXY(refinedCenters[(i + 3) % 4], p0, p1);
+    if (ang < 38 || ang > 142) return null;
+    sides[i] = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+  }
+  const minSideLen = Math.min(...sides);
+  const maxSideLen = Math.max(...sides);
+  if (minSideLen < maxOuter * 1.25) return null;
+  if (maxSideLen / minSideLen > 2.9) return null;
+  const oppA = Math.max(sides[0], sides[2]) / Math.min(sides[0], sides[2]);
+  const oppB = Math.max(sides[1], sides[3]) / Math.min(sides[1], sides[3]);
+  if (oppA > 2.1 || oppB > 2.1) return null;
+
+  const Hunit = computeHomography(
+    [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ],
+    refinedCenters,
+  );
+  if (!Hunit) return null;
+
+  return {
+    mode,
+    Hunit,
+    refinedCenters,
+    hasPredicted: false,
+    approxOuterPxs: nextOuterPxs,
+    srcW,
+    srcH,
+    fastPath: true,
+  };
 }
 
 export function cornersWithinBounds(corners, srcW, srcH, marginFrac = 0.04) {
@@ -850,12 +1044,19 @@ function isConvexRefinedQuad(pts) {
  * @param {object} [options]
  * @param {'auto'|'rgb-grid'|'ofdm-2d'} [options.expectedMode='auto']
  * @param {number} [options.maxDim=560]
- * @returns {{ mode: 'rgb-grid'|'ofdm-2d', Hunit: Float64Array, refinedCenters: Array<{x:number,y:number}>, hasPredicted: boolean }|null}
+ * @param {object|null} [options.prevQuad=null]
+ * @returns {{ mode: 'rgb-grid'|'ofdm-2d', Hunit: Float64Array, refinedCenters: Array<{x:number,y:number}>, hasPredicted: boolean, approxOuterPxs: number[], srcW: number, srcH: number, fastPath: boolean }|null}
  */
 export function findFiducialQuad(imageData, options = {}) {
   if (!imageData || !imageData.data || !imageData.width || !imageData.height) return null;
   const expectedMode = options.expectedMode ?? 'auto';
   const maxDim = options.maxDim ?? 560;
+
+  // Fast < 2 ms local re-lock path when a previous verified quad is supplied
+  if (options.prevQuad) {
+    const relocked = tryRelockPrevQuad(imageData, options.prevQuad, expectedMode);
+    if (relocked) return relocked;
+  }
 
   const work = buildGrayAndBinary(imageData, maxDim);
   const candidates = findFinderCandidates(work);
@@ -870,6 +1071,8 @@ export function findFiducialQuad(imageData, options = {}) {
     isHollow: p.kind === 'hollow',
   }));
 
+  const approxOuterPxs = new Array(4);
+  const meta = { allEdgesValid: false, outerPx: 0 };
   const refinedCenters = fullPts.map((pt, i) => {
     const prev = fullPts[(i + 3) % 4];
     const next = fullPts[(i + 1) % 4];
@@ -879,7 +1082,9 @@ export function findFiducialQuad(imageData, options = {}) {
     const dirV = (i === 0 || i === 2)
       ? unitVec(pt.x, pt.y, prev.x, prev.y)
       : unitVec(pt.x, pt.y, next.x, next.y);
-    return refineFinderCenter(data, srcW, srcH, pt.x, pt.y, pt.approxOuterPx, pt.isHollow, dirU, dirV);
+    const r = refineFinderCenter(data, srcW, srcH, pt.x, pt.y, pt.approxOuterPx, pt.isHollow, dirU, dirV, meta);
+    approxOuterPxs[i] = meta.allEdgesValid && meta.outerPx > 6 ? meta.outerPx : pt.approxOuterPx;
+    return r;
   });
 
   if (!cornersWithinBounds(refinedCenters, srcW, srcH, 0.01) || !isConvexRefinedQuad(refinedCenters)) {
@@ -902,5 +1107,9 @@ export function findFiducialQuad(imageData, options = {}) {
     Hunit,
     refinedCenters,
     hasPredicted: quad.hasPredicted,
+    approxOuterPxs,
+    srcW,
+    srcH,
+    fastPath: false,
   };
 }
