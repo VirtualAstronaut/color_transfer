@@ -76,14 +76,19 @@ const els = {
   rxOverlay: $('rx-overlay'),
   rxGridBadge: $('rx-grid-badge'),
   rxEmpty: $('rx-empty'),
+  rxEmptyText: $('rx-empty-text'),
 
   // Telemetry & completion
+  rxTelemetry: $('rx-telemetry'),
+  rxFpsLabel: $('rx-fps-label'),
   rxFps: $('rx-fps'),
   rxDecodeMs: $('rx-decode-ms'),
+  rxPpsLabel: $('rx-pps-label'),
   rxPps: $('rx-pps'),
   rxCrcStats: $('rx-crc-stats'),
   rxPct: $('rx-pct'),
   rxBlocks: $('rx-blocks'),
+  rxKbpsLabel: $('rx-kbps-label'),
   rxKbps: $('rx-kbps'),
   rxDupes: $('rx-dupes'),
   rxIncomingFile: $('rx-incoming-file'),
@@ -163,10 +168,14 @@ const state = {
   rxScanTimes: [],
   rxValidTimes: [],
   rxUniqueBytesWindow: [],
+  rxDecodeMsWindow: [],
+  rxTotalDecodeMs: 0,
+  rxTotalDecodeCount: 0,
   rxLastDecodeMs: 0,
   rxLastOverlayAt: 0,
   rxCompletedBlobUrl: null,
   rxCompletedFile: null,
+  rxCompletedSnapshot: null,
   rxLastTransferId: null,
 };
 state.rxCaptureCtx = state.rxCaptureCanvas.getContext('2d', { willReadFrequently: true });
@@ -181,21 +190,28 @@ async function registerServiceWorker() {
   try {
     const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
     const updateStatus = () => {
-      if (navigator.serviceWorker.controller || reg.active) {
-        els.offlineDot.classList.add('ready');
+      const isReady = Boolean(navigator.serviceWorker.controller || reg.active);
+      els.offlineDot.classList.toggle('ready', isReady);
+      els.offlineDot.classList.toggle('warn', !isReady);
+      if (isReady) {
         els.offlineLabel.textContent = navigator.onLine ? 'Offline Ready' : 'Offline';
       } else {
-        els.offlineDot.classList.add('warn');
         els.offlineLabel.textContent = 'Caching…';
       }
     };
+    const watchWorker = (worker) => {
+      if (worker) worker.addEventListener('statechange', updateStatus);
+    };
     updateStatus();
-    if (reg.installing) {
-      reg.installing.addEventListener('statechange', updateStatus);
-    }
+    watchWorker(reg.installing);
+    watchWorker(reg.waiting);
+    reg.addEventListener('updatefound', () => watchWorker(reg.installing));
+    navigator.serviceWorker.addEventListener('controllerchange', updateStatus);
+    navigator.serviceWorker.ready.then(updateStatus).catch(() => {});
     window.addEventListener('online', updateStatus);
     window.addEventListener('offline', updateStatus);
   } catch {
+    els.offlineDot.classList.remove('ready', 'warn');
     els.offlineLabel.textContent = 'Local';
   }
 }
@@ -614,32 +630,64 @@ function pruneRolling(arr, now, windowMs = 2000) {
 function updateReceiveTelemetry(now = performance.now()) {
   const st = state.decoder.getState();
 
-  pruneRolling(state.rxScanTimes, now);
-  pruneRolling(state.rxValidTimes, now);
-  pruneRolling(state.rxUniqueBytesWindow, now);
+  if (state.rxCompletedSnapshot) {
+    const snap = state.rxCompletedSnapshot;
+    els.rxTelemetry.classList.add('frozen');
+    els.rxFpsLabel.textContent = 'Elapsed';
+    els.rxFps.textContent = `${snap.elapsedSec.toFixed(1)}s`;
+    els.rxDecodeMs.textContent = snap.avgDecodeMs > 0
+      ? `avg ${snap.avgDecodeMs.toFixed(1)} ms/frame`
+      : 'verified';
+    els.rxPpsLabel.textContent = 'Avg pkts/s';
+    els.rxPps.textContent = snap.avgPps.toFixed(1);
+    els.rxCrcStats.textContent = snap.crcDropPct != null
+      ? `${snap.crcErrors} CRC (${snap.crcDropPct}%)`
+      : `${snap.crcErrors} CRC drop`;
+    els.rxPct.textContent = '100%';
+    els.rxBlocks.textContent = snap.overheadRatio != null
+      ? `${snap.received} / ${snap.needed} · ${snap.overheadRatio.toFixed(2)}×`
+      : `${snap.received} / ${snap.needed} blocks`;
+    els.rxProgressFill.style.width = '100%';
+    els.rxProgressBar.setAttribute('aria-valuenow', '100');
+    els.rxKbpsLabel.textContent = 'Avg Speed';
+    els.rxKbps.textContent = `${snap.avgKbps.toFixed(1)} KB/s`;
+    els.rxDupes.textContent = `${snap.duplicatePackets} dup skip`;
+  } else {
+    els.rxTelemetry.classList.remove('frozen');
+    pruneRolling(state.rxScanTimes, now);
+    pruneRolling(state.rxValidTimes, now);
+    pruneRolling(state.rxUniqueBytesWindow, now);
+    pruneRolling(state.rxDecodeMsWindow, now);
 
-  const scanFps = state.rxScanTimes.length >= 2
-    ? ((state.rxScanTimes.length - 1) * 1000) / Math.max(1, now - state.rxScanTimes[0].t)
-    : 0;
-  const pps = state.rxValidTimes.length > 0
-    ? (state.rxValidTimes.length * 1000) / 2000
-    : 0;
-  const bytesSum = state.rxUniqueBytesWindow.reduce((acc, e) => acc + e.b, 0);
-  const kbps = bytesSum / 1024 / 2;
+    const scanFps = state.rxScanTimes.length >= 2
+      ? ((state.rxScanTimes.length - 1) * 1000) / Math.max(1, now - state.rxScanTimes[0].t)
+      : 0;
+    const pps = state.rxValidTimes.length > 0
+      ? (state.rxValidTimes.length * 1000) / 2000
+      : 0;
+    const bytesSum = state.rxUniqueBytesWindow.reduce((acc, e) => acc + e.b, 0);
+    const kbps = bytesSum / 1024 / 2;
+    const avgMs = state.rxDecodeMsWindow.length > 0
+      ? state.rxDecodeMsWindow.reduce((acc, e) => acc + e.ms, 0) / state.rxDecodeMsWindow.length
+      : state.rxLastDecodeMs;
 
-  els.rxFps.textContent = scanFps.toFixed(1);
-  els.rxDecodeMs.textContent = `${state.rxLastDecodeMs.toFixed(1)} ms/frame`;
-  els.rxPps.textContent = pps.toFixed(1);
-  els.rxCrcStats.textContent = `${st.crcErrors} CRC drop`;
+    els.rxFpsLabel.textContent = 'Camera FPS';
+    els.rxFps.textContent = scanFps.toFixed(1);
+    els.rxDecodeMs.textContent = `${avgMs.toFixed(1)} ms/frame`;
+    els.rxPpsLabel.textContent = 'Valid pkts/s';
+    els.rxPps.textContent = pps.toFixed(1);
+    els.rxCrcStats.textContent = `${st.crcErrors} CRC drop`;
 
-  const pct = Math.min(100, Math.round(st.progress * 100));
-  els.rxPct.textContent = `${pct}%`;
-  els.rxBlocks.textContent = `${st.received} / ${st.needed} blocks`;
-  els.rxProgressFill.style.width = `${pct}%`;
-  els.rxProgressBar.setAttribute('aria-valuenow', String(pct));
+    const pct = Math.min(100, Math.round(st.progress * 100));
+    els.rxPct.textContent = `${pct}%`;
+    els.rxBlocks.textContent = `${st.received} / ${st.needed} blocks`;
+    els.rxProgressFill.style.width = `${pct}%`;
+    els.rxProgressBar.setAttribute('aria-valuenow', String(pct));
 
-  els.rxKbps.textContent = `${kbps.toFixed(1)} KB/s`;
-  els.rxDupes.textContent = `${st.duplicatePackets} dup skip`;
+    els.rxKbpsLabel.textContent = 'Speed';
+    els.rxKbps.textContent = `${kbps.toFixed(1)} KB/s`;
+    els.rxDupes.textContent = `${st.duplicatePackets} dup skip`;
+  }
 
   if (st.metadata) {
     const gz = st.metadata.compressed ? ' · gzip' : '';
@@ -655,12 +703,12 @@ function updateReceiveTelemetry(now = performance.now()) {
     els.rxTransferId.textContent = '—';
   }
 
-  if (st.isComplete && st.file) {
-    showCompletedFile(st.file);
+  if (st.isComplete && st.file && !state.rxCompletedSnapshot) {
+    showCompletedFile(st.file, st, now);
   }
 }
 
-function showCompletedFile(file) {
+function showCompletedFile(file, st, now = performance.now()) {
   if (state.rxCompletedFile === file) return;
   if (state.rxCompletedBlobUrl) {
     URL.revokeObjectURL(state.rxCompletedBlobUrl);
@@ -671,43 +719,91 @@ function showCompletedFile(file) {
     state.rxCompletedBlobUrl = URL.createObjectURL(file.blob);
   }
 
+  const elapsedSec = state.decoder.lastTransferStartMs
+    ? Math.max(0.05, (now - state.decoder.lastTransferStartMs) / 1000)
+    : 0.05;
+  const avgKbps = (file.originalSize / 1024) / elapsedSec;
+  const avgPps = st.validPackets / elapsedSec;
+  const totalAttempts = st.validPackets + st.crcErrors;
+  const crcDropPct = totalAttempts > 0 ? Math.round((st.crcErrors / totalAttempts) * 100) : null;
+  const overheadRatio = st.needed > 0 ? st.uniqueDataPackets / st.needed : null;
+  const avgDecodeMs = state.rxTotalDecodeCount > 0
+    ? state.rxTotalDecodeMs / state.rxTotalDecodeCount
+    : 0;
+
+  state.rxCompletedSnapshot = {
+    elapsedSec,
+    avgKbps,
+    avgPps,
+    avgDecodeMs,
+    crcErrors: st.crcErrors,
+    crcDropPct,
+    duplicatePackets: st.duplicatePackets,
+    received: st.received,
+    needed: st.needed,
+    overheadRatio,
+  };
+
   els.rxComplete.hidden = false;
   els.rxComplete.classList.toggle('failed', !file.verified);
   els.rxVerifyBadge.classList.toggle('failed', !file.verified);
   els.rxVerifyBadge.textContent = file.verified ? 'SHA-256 Verified' : 'Integrity Check Failed';
   els.rxFileName.textContent = file.name;
-  const elapsed = state.decoder.lastTransferStartMs
-    ? ((performance.now() - state.decoder.lastTransferStartMs) / 1000).toFixed(1)
-    : null;
-  const speedPart = elapsed && Number(elapsed) > 0
-    ? ` · ${(file.originalSize / 1024 / Number(elapsed)).toFixed(1)} KB/s avg`
-    : '';
-  els.rxFileMeta.textContent = `${formatBytes(file.originalSize)}${speedPart} · SHA-256 ${file.sha256}`;
+  els.rxFileMeta.textContent = `${formatBytes(file.originalSize)} · ${elapsedSec.toFixed(1)}s · ${avgKbps.toFixed(1)} KB/s avg · SHA-256 ${file.sha256}`;
   els.rxStatus.textContent = file.verified ? 'Transfer complete' : 'SHA-256 mismatch';
+
+  if (state.rxRunning) {
+    stopCamera({ preserveStatus: true, completed: true });
+  } else {
+    els.rxStartBtn.textContent = 'Scan Next';
+  }
+
+  updateReceiveTelemetry(now);
+  requestAnimationFrame(() => {
+    els.rxComplete.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
 }
 
 function resetDecoder() {
   state.decoder.reset();
+  state.rxScanTimes = [];
   state.rxValidTimes = [];
   state.rxUniqueBytesWindow = [];
+  state.rxDecodeMsWindow = [];
+  state.rxTotalDecodeMs = 0;
+  state.rxTotalDecodeCount = 0;
+  state.rxLastDecodeMs = 0;
   state.rxCompletedFile = null;
+  state.rxCompletedSnapshot = null;
   state.rxLastTransferId = null;
   if (state.rxCompletedBlobUrl) {
     URL.revokeObjectURL(state.rxCompletedBlobUrl);
     state.rxCompletedBlobUrl = null;
   }
   els.rxComplete.hidden = true;
+  els.rxEmpty.classList.remove('done');
+  els.rxEmptyText.textContent = 'Point the rear camera at the sender’s white-framed RGB grid. Corner fiducials lock automatically.';
+  els.rxStartBtn.textContent = 'Start Camera';
   els.rxSwatches.forEach((s) => { s.style.backgroundColor = '#1f262f'; });
   updateReceiveTelemetry();
   if (state.rxRunning) els.rxStatus.textContent = 'Scanning…';
 }
 
 async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
+  if (state.rxCompletedSnapshot) {
+    return { detected: null, packetAccepted: false };
+  }
+
   const now = performance.now();
   const prevUniqueBytes = state.decoder.uniqueDataBytes;
   const detected = phy.detectFrame(imageData, { returnGeometryOnFail: true });
   state.rxScanTimes.push({ t: now });
-  state.rxLastDecodeMs = detected ? detected.decodeMs : 0;
+  if (detected) {
+    state.rxLastDecodeMs = detected.decodeMs;
+    state.rxDecodeMsWindow.push({ t: now, ms: detected.decodeMs });
+    state.rxTotalDecodeMs += detected.decodeMs;
+    state.rxTotalDecodeCount++;
+  }
 
   let packetAccepted = false;
   if (detected && detected.packetBytes) {
@@ -736,7 +832,7 @@ async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
     els.rxGridBadge.hidden = true;
   }
 
-  if (drawLiveOverlay) {
+  if (drawLiveOverlay && !state.rxCompletedSnapshot) {
     drawOverlay(detected?.corners ?? null, packetAccepted, imageData.width, imageData.height);
     state.rxLastOverlayAt = now;
   }
@@ -787,6 +883,9 @@ async function startCamera(deviceId = null) {
     return;
   }
 
+  if (state.decoder.getState().isComplete) {
+    resetDecoder();
+  }
   stopCamera();
 
   const videoConstraints = {
@@ -810,6 +909,7 @@ async function startCamera(deviceId = null) {
 
     state.rxRunning = true;
     els.rxEmpty.hidden = true;
+    els.rxEmpty.classList.remove('done');
     els.rxStartBtn.disabled = true;
     els.rxStopBtn.disabled = false;
     const track = stream.getVideoTracks()[0];
@@ -827,7 +927,7 @@ async function startCamera(deviceId = null) {
   }
 }
 
-function stopCamera() {
+function stopCamera({ preserveStatus = false, completed = false } = {}) {
   state.rxRunning = false;
   if (state.rxRafId) cancelAnimationFrame(state.rxRafId);
   state.rxRafId = null;
@@ -840,12 +940,28 @@ function stopCamera() {
   els.rxStopBtn.disabled = true;
   els.rxEmpty.hidden = false;
   clearOverlay();
-  els.rxStatus.textContent = 'Camera idle';
+
+  if (completed) {
+    els.rxEmpty.classList.add('done');
+    els.rxEmptyText.textContent = 'Transfer complete · camera paused. Save the file below or tap Scan Next.';
+    els.rxStartBtn.textContent = 'Scan Next';
+  } else {
+    els.rxEmpty.classList.remove('done');
+    els.rxEmptyText.textContent = 'Point the rear camera at the sender’s white-framed RGB grid. Corner fiducials lock automatically.';
+    els.rxStartBtn.textContent = 'Start Camera';
+  }
+
+  if (!preserveStatus) {
+    els.rxStatus.textContent = 'Camera idle';
+  }
 }
 
 async function decodeStaticImageFile(file) {
   if (!file) return;
   showNotice(els.rxNotice, '');
+  if (state.decoder.getState().isComplete) {
+    resetDecoder();
+  }
   try {
     const bitmap = await createImageBitmap(file);
     const canvas = document.createElement('canvas');
@@ -861,7 +977,7 @@ async function decodeStaticImageFile(file) {
       showNotice(els.rxNotice, 'No valid 8-color RGB grid detected in that image.');
     } else if (!packetAccepted) {
       showNotice(els.rxNotice, `Grid (${detected.gridSize}×${detected.gridSize}) found, but CRC check rejected the packet.`);
-    } else {
+    } else if (!state.rxCompletedSnapshot) {
       els.rxStatus.textContent = `Decoded ${detected.gridSize}×${detected.gridSize} image (${detected.decodeMs.toFixed(1)} ms)`;
     }
   } catch (err) {
@@ -870,7 +986,7 @@ async function decodeStaticImageFile(file) {
 }
 
 els.rxStartBtn.addEventListener('click', () => startCamera());
-els.rxStopBtn.addEventListener('click', stopCamera);
+els.rxStopBtn.addEventListener('click', () => stopCamera());
 els.rxResetBtn.addEventListener('click', resetDecoder);
 els.rxSwitchBtn.addEventListener('click', () => {
   if (state.rxDevices.length < 2) return;

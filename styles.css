@@ -1008,10 +1008,24 @@ body {
   display: none;
 }
 
+/* Frozen Completed Telemetry & Viewfinder State */
+
+.telemetry-strip.frozen {
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.viewport-empty.done svg {
+  color: var(--accent);
+}
+
+.viewport-empty.done p {
+  color: var(--text);
+}
+
 /* Footer */
 
 .app-footer {
-  padding: 14px 20px;
+  padding: 14px 20px max(20px, calc(env(safe-area-inset-bottom) + 16px));
   text-align: center;
   font-size: 11.5px;
   color: var(--text-subtle);
@@ -1048,6 +1062,12 @@ body {
 
   .main {
     padding: 14px;
+  }
+
+  .camera-toolbar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
 
   .telemetry-strip {

@@ -192,18 +192,18 @@
               <path d="M16 20h2a2 2 0 0 0 2-2v-2"/>
               <rect x="8" y="8" width="8" height="8" rx="1"/>
             </svg>
-            <p>Point the rear camera at the sender’s white-framed RGB grid. Corner fiducials lock automatically.</p>
+            <p id="rx-empty-text">Point the rear camera at the sender’s white-framed RGB grid. Corner fiducials lock automatically.</p>
           </div>
         </div>
 
-        <div class="telemetry-strip">
+        <div class="telemetry-strip" id="rx-telemetry">
           <div class="metric">
-            <span class="metric-label">Camera FPS</span>
+            <span class="metric-label" id="rx-fps-label">Camera FPS</span>
             <span class="metric-value mono" id="rx-fps">0.0</span>
-            <span class="metric-sub mono" id="rx-decode-ms">0 ms/frame</span>
+            <span class="metric-sub mono" id="rx-decode-ms">0.0 ms/frame</span>
           </div>
           <div class="metric">
-            <span class="metric-label">Valid pkts/s</span>
+            <span class="metric-label" id="rx-pps-label">Valid pkts/s</span>
             <span class="metric-value mono" id="rx-pps">0.0</span>
             <span class="metric-sub mono" id="rx-crc-stats">0 CRC drop</span>
           </div>
@@ -213,7 +213,7 @@
             <span class="metric-sub mono" id="rx-blocks">0 / 0 blocks</span>
           </div>
           <div class="metric">
-            <span class="metric-label">Speed</span>
+            <span class="metric-label" id="rx-kbps-label">Speed</span>
             <span class="metric-value mono" id="rx-kbps">0.0 KB/s</span>
             <span class="metric-sub mono" id="rx-dupes">0 dup skip</span>
           </div>

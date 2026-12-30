@@ -561,7 +561,8 @@ export class FountainEncoder {
     if (wantCompress && supportsGzip() && raw.length > 0) {
       try {
         const gz = await gzipCompress(raw);
-        if (gz.length < raw.length) {
+        // Only keep gzip if it meaningfully shrinks the payload (>= 2% saved)
+        if (gz.length < raw.length * 0.98) {
           payloadData = gz;
           compressed = true;
         }
