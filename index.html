@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Zero-dependency offline PWA for air-gapped optical file transfer using LT fountain codes and an 8-color RGB grid.">
+  <meta name="theme-color" content="#0b0d10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="OpticLink">
+  <title>OpticLink — Air-Gapped Optical Transfer</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <img class="brand-mark" src="./icon.svg" alt="" width="28" height="28">
+      <div class="brand-text">
+        <h1 class="brand-title">OpticLink</h1>
+        <span class="brand-sub">LT Fountain · 8-Color RGB Grid</span>
+      </div>
+    </div>
+
+    <div class="header-right">
+      <span class="offline-status" id="offline-status" title="Service Worker offline cache status">
+        <span class="status-dot" id="offline-dot" aria-hidden="true"></span>
+        <span class="offline-label" id="offline-label">Local</span>
+      </span>
+
+      <nav class="tabs" role="tablist" aria-label="Transfer mode">
+        <button id="tab-send" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-send">Send</button>
+        <button id="tab-receive" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-receive">Receive</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- SEND MODE -->
+    <section id="panel-send" class="panel active" role="tabpanel" aria-labelledby="tab-send">
+      <div class="send-grid">
+        <div class="controls-pane">
+          <div class="control-group">
+            <span class="control-label">File</span>
+            <label class="dropzone" id="dropzone" for="file-input">
+              <svg class="dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 16V4"/>
+                <path d="m7 9 5-5 5 5"/>
+                <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+              </svg>
+              <span class="dropzone-title">Drop a file here or tap to browse</span>
+              <span class="dropzone-hint">Stays 100% on device · no network used</span>
+              <input id="file-input" type="file" aria-label="Choose file to send">
+            </label>
+
+            <div class="file-summary" id="file-summary" hidden>
+              <div class="file-summary-top">
+                <span class="file-name" id="send-filename">—</span>
+                <button id="clear-file-btn" class="btn-link" type="button">Clear</button>
+              </div>
+              <div class="file-meta-grid">
+                <span>Size: <strong class="mono" id="send-orig-size">—</strong></span>
+                <span>Wire: <strong class="mono" id="send-wire-size">—</strong></span>
+                <span>Blocks (K): <strong class="mono" id="send-block-count">—</strong></span>
+                <span>ID: <strong class="mono" id="send-transfer-id">—</strong></span>
+              </div>
+              <div class="file-hash mono" id="send-sha256">SHA-256: —</div>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <div class="control-label-row">
+              <span class="control-label">Grid Density</span>
+              <span class="control-value mono" id="density-capacity">711 B/pkt</span>
+            </div>
+            <div class="segmented" role="group" aria-label="Grid density">
+              <button class="seg-btn" type="button" data-profile="safe">
+                <span class="seg-title">Safe</span>
+                <span class="seg-sub mono">32×32</span>
+              </button>
+              <button class="seg-btn active" type="button" data-profile="balanced">
+                <span class="seg-title">Balanced</span>
+                <span class="seg-sub mono">48×48</span>
+              </button>
+              <button class="seg-btn" type="button" data-profile="dense">
+                <span class="seg-title">Dense</span>
+                <span class="seg-sub mono">64×64</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <div class="control-label-row">
+              <label class="control-label" for="fps-slider">Frame Rate</label>
+              <span class="control-value mono" id="fps-readout">10 FPS</span>
+            </div>
+            <input id="fps-slider" class="slider" type="range" min="4" max="20" step="1" value="10">
+            <div class="slider-ticks mono">
+              <span>4</span>
+              <span>8</span>
+              <span>12</span>
+              <span>16</span>
+              <span>20 FPS</span>
+            </div>
+          </div>
+
+          <label class="toggle-row" for="gzip-toggle">
+            <span class="toggle-text">
+              <span class="toggle-title">Gzip compression</span>
+              <span class="toggle-sub" id="gzip-status">Native CompressionStream when smaller</span>
+            </span>
+            <input id="gzip-toggle" class="toggle-input" type="checkbox" checked>
+          </label>
+
+          <div class="estimate-bar">
+            <div class="estimate-item">
+              <span class="estimate-label">Est. Time</span>
+              <span class="estimate-val mono" id="est-time">—</span>
+            </div>
+            <div class="estimate-item">
+              <span class="estimate-label">Throughput</span>
+              <span class="estimate-val mono" id="est-rate">6.9 KB/s</span>
+            </div>
+            <div class="estimate-item">
+              <span class="estimate-label">Frames</span>
+              <span class="estimate-val mono" id="est-frames">—</span>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button id="send-start-btn" class="btn btn-primary" type="button" disabled>Start</button>
+            <button id="send-pause-btn" class="btn" type="button" disabled>Pause</button>
+            <button id="send-stop-btn" class="btn btn-danger" type="button" disabled>Stop</button>
+          </div>
+
+          <div class="notice" id="send-notice" hidden></div>
+        </div>
+
+        <div class="emitter-pane">
+          <div class="emitter-frame" id="emitter-frame">
+            <canvas id="tx-canvas" width="648" height="648" aria-label="Optical RGB grid transmitter canvas"></canvas>
+          </div>
+          <div class="expand-exit" id="expand-exit">
+            <span class="mono" id="expand-frame-label">Frame 0</span>
+            <button id="expand-pause-btn" class="btn btn-sm" type="button">Pause</button>
+            <button id="expand-close-btn" class="btn btn-sm btn-primary" type="button">Exit</button>
+          </div>
+
+          <div class="emitter-footer">
+            <div class="emitter-stats mono">
+              <span>Frame <strong id="tx-frame">0</strong></span>
+              <span>Packet <strong id="tx-packet-info">Idle</strong></span>
+              <span>Actual <strong id="tx-fps">0.0</strong> FPS</span>
+              <span>Elapsed <strong id="tx-elapsed">0:00</strong></span>
+            </div>
+            <button id="expand-btn" class="btn btn-sm" type="button">Expand</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RECEIVE MODE -->
+    <section id="panel-receive" class="panel" role="tabpanel" aria-labelledby="tab-receive">
+      <div class="receive-stack">
+        <div class="camera-toolbar">
+          <div class="camera-actions">
+            <button id="rx-start-btn" class="btn btn-primary" type="button">Start Camera</button>
+            <button id="rx-stop-btn" class="btn" type="button" disabled>Stop</button>
+            <button id="rx-switch-btn" class="btn btn-sm" type="button" hidden>Switch Camera</button>
+            <button id="rx-reset-btn" class="btn btn-sm" type="button">Reset</button>
+            <label class="btn btn-sm file-btn" for="rx-image-input">
+              Decode Image
+              <input id="rx-image-input" type="file" accept="image/*">
+            </label>
+          </div>
+          <span class="camera-status-text mono" id="rx-status">Camera idle</span>
+        </div>
+
+        <div class="notice" id="rx-notice" hidden></div>
+
+        <div class="viewport" id="rx-viewport">
+          <video id="rx-video" playsinline muted autoplay></video>
+          <canvas id="rx-overlay" class="overlay"></canvas>
+          <span class="viewport-badge mono" id="rx-grid-badge" hidden>48×48</span>
+          <div class="viewport-empty" id="rx-empty">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 8V6a2 2 0 0 1 2-2h2"/>
+              <path d="M4 16v2a2 2 0 0 0 2 2h2"/>
+              <path d="M16 4h2a2 2 0 0 1 2 2v2"/>
+              <path d="M16 20h2a2 2 0 0 0 2-2v-2"/>
+              <rect x="8" y="8" width="8" height="8" rx="1"/>
+            </svg>
+            <p>Point the rear camera at the sender’s white-framed RGB grid. Corner fiducials lock automatically.</p>
+          </div>
+        </div>
+
+        <div class="telemetry-strip">
+          <div class="metric">
+            <span class="metric-label">Camera FPS</span>
+            <span class="metric-value mono" id="rx-fps">0.0</span>
+            <span class="metric-sub mono" id="rx-decode-ms">0 ms/frame</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Valid pkts/s</span>
+            <span class="metric-value mono" id="rx-pps">0.0</span>
+            <span class="metric-sub mono" id="rx-crc-stats">0 CRC drop</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Decoded</span>
+            <span class="metric-value mono" id="rx-pct">0%</span>
+            <span class="metric-sub mono" id="rx-blocks">0 / 0 blocks</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Speed</span>
+            <span class="metric-value mono" id="rx-kbps">0.0 KB/s</span>
+            <span class="metric-sub mono" id="rx-dupes">0 dup skip</span>
+          </div>
+        </div>
+
+        <div class="decode-progress-wrap">
+          <div class="progress-header">
+            <span id="rx-incoming-file">Waiting for metadata packet…</span>
+            <span class="mono" id="rx-transfer-id">—</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="rx-progress-bar">
+            <div class="progress-fill" id="rx-progress-fill"></div>
+          </div>
+          <div class="calib-row">
+            <span>Dynamic 8-color centroids (K R G B C M Y W)</span>
+            <div class="swatch-strip" id="rx-swatches" aria-label="Live calibrated RGB centroids">
+              <span class="swatch" title="K"></span>
+              <span class="swatch" title="R"></span>
+              <span class="swatch" title="G"></span>
+              <span class="swatch" title="B"></span>
+              <span class="swatch" title="C"></span>
+              <span class="swatch" title="M"></span>
+              <span class="swatch" title="Y"></span>
+              <span class="swatch" title="W"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="complete-card" id="rx-complete" hidden>
+          <div class="complete-info">
+            <span class="verify-badge" id="rx-verify-badge">SHA-256 Verified</span>
+            <div class="complete-filename" id="rx-file-name">—</div>
+            <div class="complete-meta mono" id="rx-file-meta">—</div>
+          </div>
+          <button id="rx-save-btn" class="btn btn-accent" type="button">Save File</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    Zero external dependencies · Two-layer transport/PHY architecture · Ready for offline airplane mode
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
