@@ -202,6 +202,9 @@ const state = {
   rxTotalDecodeMs: 0,
   rxTotalDecodeCount: 0,
   rxLastDecodeMs: 0,
+  rxRsCorrectedBytes: 0,
+  rxRsCodewordsFixed: 0,
+  rxRsFailed: 0,
   rxLockedMode: null,
   rxLockedGridSize: null,
   rxCompletedBlobUrl: null,
@@ -405,7 +408,7 @@ function emitOneFrame(now) {
   const info = state.encoder.lastPacketInfo;
   const label = info.type === 'meta'
     ? `Meta ${info.metaChunkIndex + 1}/${info.metaChunkCount}`
-    : `deg ${info.degree}`;
+    : (info.phase === 'systematic' ? `blk ${info.blockIndex}` : `rep deg ${info.degree}`);
 
   els.txStatusLine.textContent = `Frame ${state.txFramesSent} · ${label} · ${actualFps.toFixed(1)} FPS`;
   els.expandFrameLabel.textContent = `Frame ${state.txFramesSent} · ${label}`;
@@ -667,10 +670,12 @@ function updateReceiveTelemetry(now = performance.now()) {
     els.rxDecodeMs.textContent = snap.avgDecodeMs > 0 ? `avg ${snap.avgDecodeMs.toFixed(1)} ms` : '—';
     els.rxReadsPps.textContent = `${snap.avgReadsPps.toFixed(1)}/s`;
     els.rxCrcStats.textContent = snap.crcDropPct != null
-      ? `${snap.crcErrors} (${snap.crcDropPct}%)`
-      : String(snap.crcErrors);
+      ? `${snap.crcErrors} (${snap.crcDropPct}%)${snap.rsFixedText}`
+      : `${snap.crcErrors}${snap.rsFixedText}`;
     els.rxDupes.textContent = String(snap.duplicatePackets);
-    els.rxDetailsMeta.textContent = `${snap.modeLabel} · ${snap.crcErrors} CRC`;
+    els.rxDetailsMeta.textContent = snap.rsCorrectedBytes > 0
+      ? `${snap.modeLabel} · ${snap.rsCorrectedBytes}B RS · ${snap.crcErrors} CRC`
+      : `${snap.modeLabel} · ${snap.crcErrors} CRC`;
   } else {
     els.rxTelemetry.classList.remove('frozen');
     pruneRolling(state.rxScanTimes, now);
@@ -704,13 +709,18 @@ function updateReceiveTelemetry(now = performance.now()) {
     els.rxBlocks.textContent = `${st.received} / ${st.needed}`;
     els.rxDecodeMs.textContent = `${avgMs.toFixed(1)} ms`;
     els.rxReadsPps.textContent = `${readsPps.toFixed(1)}/s`;
-    els.rxCrcStats.textContent = String(st.crcErrors);
+    const rsText = state.rxRsCorrectedBytes > 0 || state.rxRsFailed > 0
+      ? ` · RS ${state.rxRsCorrectedBytes}B/${state.rxRsFailed}f`
+      : '';
+    els.rxCrcStats.textContent = `${st.crcErrors}${rsText}`;
     els.rxDupes.textContent = String(st.duplicatePackets);
 
     const shortMode = state.rxLockedMode
       ? (state.rxLockedMode === 'ofdm-2d' ? 'OFDM' : 'RGB')
       : 'Auto';
-    els.rxDetailsMeta.textContent = `${shortMode} · ${st.crcErrors} CRC`;
+    els.rxDetailsMeta.textContent = state.rxRsCorrectedBytes > 0
+      ? `${shortMode} · ${state.rxRsCorrectedBytes}B RS · ${st.crcErrors} CRC`
+      : `${shortMode} · ${st.crcErrors} CRC`;
   }
 
   if (st.metadata) {
@@ -756,6 +766,9 @@ function showCompletedFile(file, st, now = performance.now()) {
   const overheadRatio = st.needed > 0 ? st.uniqueDataPackets / st.needed : null;
   const avgDecodeMs = state.rxTotalDecodeCount > 0 ? state.rxTotalDecodeMs / state.rxTotalDecodeCount : 0;
   const modeLabel = state.rxLockedMode ? (state.rxLockedMode === 'ofdm-2d' ? 'OFDM' : 'RGB') : 'Auto';
+  const rsFixedText = state.rxRsCorrectedBytes > 0 || state.rxRsFailed > 0
+    ? ` · RS ${state.rxRsCorrectedBytes}B/${state.rxRsCodewordsFixed}cw/${state.rxRsFailed}f`
+    : '';
 
   state.rxCompletedSnapshot = {
     elapsedSec,
@@ -770,6 +783,8 @@ function showCompletedFile(file, st, now = performance.now()) {
     needed: st.needed,
     overheadRatio,
     modeLabel,
+    rsCorrectedBytes: state.rxRsCorrectedBytes,
+    rsFixedText,
   };
 
   els.rxComplete.hidden = false;
@@ -805,6 +820,9 @@ function resetDecoder() {
   state.rxTotalDecodeMs = 0;
   state.rxTotalDecodeCount = 0;
   state.rxLastDecodeMs = 0;
+  state.rxRsCorrectedBytes = 0;
+  state.rxRsCodewordsFixed = 0;
+  state.rxRsFailed = 0;
   state.rxLockedMode = null;
   state.rxLockedGridSize = null;
   state.rxCompletedFile = null;
@@ -858,6 +876,9 @@ async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
     state.rxDecodeMsWindow.push({ t: now, ms: detected.decodeMs });
     state.rxTotalDecodeMs += detected.decodeMs;
     state.rxTotalDecodeCount++;
+    if (detected.rsCorrectedBytes) state.rxRsCorrectedBytes += detected.rsCorrectedBytes;
+    if (detected.rsCodewordsFixed) state.rxRsCodewordsFixed += detected.rsCodewordsFixed;
+    if (detected.rsFailed) state.rxRsFailed++;
   }
 
   let packetAccepted = false;
@@ -950,15 +971,34 @@ async function startCamera(deviceId = null) {
   if (state.decoder.getState().isComplete) resetDecoder();
   stopCamera();
 
-  const videoConstraints = {
-    width: { ideal: 1280, min: 640 },
-    height: { ideal: 720, min: 480 },
-  };
-  if (deviceId) videoConstraints.deviceId = { exact: deviceId };
-  else videoConstraints.facingMode = { ideal: 'environment' };
+  const baseConstraints = deviceId
+    ? { deviceId: { exact: deviceId } }
+    : { facingMode: { ideal: 'environment' } };
 
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          ...baseConstraints,
+          width: { ideal: 1920, min: 640 },
+          height: { ideal: 1080, min: 480 },
+        },
+      });
+    } catch (err) {
+      if (err?.name !== 'OverconstrainedError' && err?.name !== 'ConstraintNotSatisfiedError') {
+        throw err;
+      }
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          ...baseConstraints,
+          width: { ideal: 1280, min: 640 },
+          height: { ideal: 720, min: 480 },
+        },
+      });
+    }
     state.rxStream = stream;
     els.rxVideo.srcObject = stream;
     await els.rxVideo.play();

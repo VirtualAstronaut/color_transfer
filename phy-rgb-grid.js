@@ -4,13 +4,11 @@
  * Implements the pluggable PHY interface strictly over Uint8Array packet bytes:
  *   - encodeFrame(packetBytes, canvas, options?)
  *   - decodeFrame(imageData, options?) -> Uint8Array | null
- *   - detectFrame(imageData, options?) -> { mode, packetBytes, corners, gridSize, centroids, decodeMs, confidence, profile } | null
+ *   - detectFrame(imageData, options?) -> { mode, packetBytes, corners, gridSize, centroids, decodeMs, confidence, profile, rsCorrectedBytes, rsCodewordsFixed, rsFailed } | null
  *
- * Features:
- *   - Deterministic XOR data whitening so sparse/zero-padded metadata packets never flash solid black
- *   - Atomic ImageData canvas rendering (prevents mid-bucket partial frame tearing)
- *   - Shared hardened fiducial detection (3 solid + 1 hollow BR) with strict bounds checks
- *   - 8-color calibration strip along all 4 inner borders for WB, crosstalk, and gradient compensation
+ * Pipeline:
+ *   Send:    packetBytes -> RS encode (C codewords) -> round-robin interleave -> XOR whiten -> RGB cells (atomic putImageData)
+ *   Receive: 3x3 center-patch avg -> BW gradient + 3x3 crosstalk unmix + YCbCr classify -> de-whiten -> de-interleave -> RS decode
  */
 
 import {
@@ -24,6 +22,7 @@ import {
   findFiducialQuad,
   cornersWithinBounds,
 } from './phy-fiducials.js';
+import { rsEncode, rsDecode } from './rs-fec.js';
 
 export { QUIET_ZONE_CELLS, FINDER_SIZE, computeHomography };
 export const CORNER_RESERVE = 8; // 7x7 finder + 1-cell white separator
@@ -41,10 +40,15 @@ export const PALETTE_RGB = [
   [255, 255, 255], // 7: W (111)
 ];
 
+const IDEAL_BITS = PALETTE_RGB.map(([r, g, b]) => [r ? 1 : 0, g ? 1 : 0, b ? 1 : 0]);
 const PALETTE_CSS = PALETTE_RGB.map(([r, g, b]) => `rgb(${r},${g},${b})`);
 
 // Calibration strip order: K, R, G, B, C, M, Y, W
 export const CALIBRATION_ORDER = [0, 4, 2, 1, 3, 5, 6, 7];
+
+// Luminance-weighted YCbCr squared distance weights (reduces viewing-angle dimming flips)
+const YCC_W_Y = 0.45;
+const YCC_W_C = 1.45;
 
 export const PROFILES = {
   safe: {
@@ -52,7 +56,12 @@ export const PROFILES = {
     label: 'Safe',
     gridSize: 32,
     dataCells: 704,
-    packetSize: 264,
+    rawSize: 264,
+    rsCodewords: 2,
+    rsN: 132,
+    rsK: 108,
+    rsNsym: 24,
+    packetSize: 216, // 2 * (132 - 24) post-RS usable bytes
     description: '32×32',
   },
   balanced: {
@@ -60,7 +69,12 @@ export const PROFILES = {
     label: 'Balanced',
     gridSize: 48,
     dataCells: 1920,
-    packetSize: 720,
+    rawSize: 720,
+    rsCodewords: 3,
+    rsN: 240,
+    rsK: 208,
+    rsNsym: 32,
+    packetSize: 624, // 3 * (240 - 32) post-RS usable bytes
     description: '48×48',
   },
   dense: {
@@ -68,7 +82,12 @@ export const PROFILES = {
     label: 'Dense',
     gridSize: 64,
     dataCells: 3648,
-    packetSize: 1368,
+    rawSize: 1368,
+    rsCodewords: 6,
+    rsN: 228,
+    rsK: 196,
+    rsNsym: 32,
+    packetSize: 1176, // 6 * (228 - 32) post-RS usable bytes
     description: '64×64',
   },
 };
@@ -112,9 +131,24 @@ function xorWithMaskInPlace(bytes) {
   }
 }
 
-// --- Precomputed Cell Layouts ---
+// --- Precomputed Cell Layouts & RS Scratch Buffers ---
 
 const layoutCache = new Map();
+const rsScratchCache = new Map();
+
+function getRsScratch(spec) {
+  let sc = rsScratchCache.get(spec.id);
+  if (sc) return sc;
+  sc = {
+    cwIn: new Uint8Array(spec.rsN),
+    cwOut: new Uint8Array(spec.rsN),
+    wire: new Uint8Array(spec.rawSize),
+    padded: new Uint8Array(spec.packetSize),
+    symbols: new Uint8Array(spec.dataCells),
+  };
+  rsScratchCache.set(spec.id, sc);
+  return sc;
+}
 
 function getProfileSpec(profileOrSize) {
   if (!profileOrSize) return PROFILES.balanced;
@@ -128,8 +162,16 @@ function getProfileSpec(profileOrSize) {
   return PROFILES.balanced;
 }
 
+/**
+ * Returns post-RS usable packet byte capacity for the given profile.
+ * Layer 1 (transport.js) stays completely unaware of raw RS parity bytes.
+ */
 export function getPacketSize(profile = 'balanced') {
   return getProfileSpec(profile).packetSize;
+}
+
+export function getRawPacketSize(profile = 'balanced') {
+  return getProfileSpec(profile).rawSize;
 }
 
 function isCornerZone(x, y, n) {
@@ -167,10 +209,12 @@ function getLayout(gridSize) {
     }
   }
 
+  const spec = PROFILE_BY_GRID.get(gridSize);
   const layout = {
     gridSize,
     dataCells: dataCoords.length >>> 1,
-    packetSize: ((dataCoords.length >>> 1) * 3) >>> 3,
+    rawSize: ((dataCoords.length >>> 1) * 3) >>> 3,
+    packetSize: spec.packetSize,
     dataCoords: new Uint8Array(dataCoords),
     calibCells,
   };
@@ -178,7 +222,7 @@ function getLayout(gridSize) {
   return layout;
 }
 
-// --- Encoder (Atomic ImageData buffer to avoid mid-draw tearing) ---
+// --- Encoder (RS encode -> interleave -> whiten -> atomic ImageData render) ---
 
 let encoderImageBuf = null;
 let encoderBufSize = 0;
@@ -289,7 +333,8 @@ function renderSymbolGrid(symbols, canvas, gridSize, preferredSize) {
 }
 
 /**
- * Encodes raw packet bytes into a whitened 8-color RGB grid on the target canvas.
+ * Encodes raw packet bytes with shortened GF(256) RS-FEC, round-robin interleaving,
+ * deterministic XOR whitening, and atomic 8-color RGB grid rendering.
  */
 export function encodeFrame(packetBytes, canvas, options = {}) {
   if (!(packetBytes instanceof Uint8Array)) {
@@ -298,23 +343,36 @@ export function encodeFrame(packetBytes, canvas, options = {}) {
   const spec = chooseProfileForBytes(packetBytes.length, options.profile ?? options.gridSize);
   if (packetBytes.length > spec.packetSize) {
     throw new RangeError(
-      `Packet length ${packetBytes.length} exceeds ${spec.id} capacity (${spec.packetSize} bytes)`,
+      `Packet length ${packetBytes.length} exceeds ${spec.id} post-RS capacity (${spec.packetSize} bytes)`,
     );
   }
 
   const layout = getLayout(spec.gridSize);
-  const whitened = new Uint8Array(spec.packetSize);
-  whitened.set(packetBytes);
-  xorWithMaskInPlace(whitened);
+  const sc = getRsScratch(spec);
+  const { padded, cwOut, wire, symbols } = sc;
 
-  const symbols = new Uint8Array(layout.dataCells);
+  padded.fill(0);
+  padded.set(packetBytes, 0);
+
+  // RS encode each shortened codeword and round-robin interleave across the grid
+  const { rsCodewords: C, rsN: n, rsK: k, rsNsym: nsym } = spec;
+  for (let c = 0; c < C; c++) {
+    rsEncode(padded.subarray(c * k, (c + 1) * k), nsym, cwOut);
+    for (let i = 0; i < n; i++) {
+      wire[i * C + c] = cwOut[i];
+    }
+  }
+
+  // Whiten interleaved bytes so sparse/zero-padded packets maintain balanced luminance
+  xorWithMaskInPlace(wire);
+
   let bitPos = 0;
   for (let i = 0; i < layout.dataCells; i++) {
     let val = 0;
     for (let b = 0; b < 3; b++) {
       const byteIdx = bitPos >>> 3;
       const bitIdx = 7 - (bitPos & 7);
-      val = (val << 1) | ((whitened[byteIdx] >>> bitIdx) & 1);
+      val = (val << 1) | ((wire[byteIdx] >>> bitIdx) & 1);
       bitPos++;
     }
     symbols[i] = val;
@@ -325,6 +383,7 @@ export function encodeFrame(packetBytes, canvas, options = {}) {
   return {
     gridSize: spec.gridSize,
     packetSize: spec.packetSize,
+    rawPacketSize: spec.rawSize,
     cellPx: Math.floor(canvas.width / totalCells),
     pixelSize: canvas.width,
   };
@@ -437,7 +496,12 @@ function trimmedMeanRgb(samples) {
   return [r / count, g / count, b / count];
 }
 
-const CROSS_OFFSETS = [[0, 0], [0.14, 0], [-0.14, 0], [0, 0.14], [0, -0.14]];
+// Reused scratch buffers & sorting helper preserved for zero-churn sampling
+const PATCH_3X3_OFFSETS = [
+  [-0.2, -0.2], [0, -0.2], [0.2, -0.2],
+  [-0.2, 0],    [0, 0],    [0.2, 0],
+  [-0.2, 0.2],  [0, 0.2],  [0.2, 0.2],
+];
 const tmpRgb = [0, 0, 0];
 const rsBuf = [0, 0, 0, 0, 0];
 const gsBuf = [0, 0, 0, 0, 0];
@@ -455,15 +519,40 @@ function sort5(arr) {
   }
 }
 
-function sampleCellMedianRgb(H, data, srcW, srcH, gx, gy, multiSample, out) {
+// 3x3 center-patch average confined to the inner ~40-50% of each cell
+function sampleCellPatchRgb(H, data, srcW, srcH, gx, gy, multiSample, out) {
   if (!multiSample) {
     const pt = projectPoint(H, gx + 0.5, gy + 0.5);
     if (!pt) return false;
     sampleRgbBilinear(data, srcW, srcH, pt.x, pt.y, out);
     return true;
   }
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  const cx = gx + 0.5;
+  const cy = gy + 0.5;
+  for (let i = 0; i < 9; i++) {
+    const pt = projectPoint(H, cx + PATCH_3X3_OFFSETS[i][0], cy + PATCH_3X3_OFFSETS[i][1]);
+    if (!pt) return false;
+    sampleRgbBilinear(data, srcW, srcH, pt.x, pt.y, tmpRgb);
+    rSum += tmpRgb[0];
+    gSum += tmpRgb[1];
+    bSum += tmpRgb[2];
+  }
+  const inv = 1 / 9;
+  out[0] = rSum * inv;
+  out[1] = gSum * inv;
+  out[2] = bSum * inv;
+  return true;
+}
+
+// Preserved median cross helper using sort5 scratch buffers (kept for diagnostic/contract parity)
+export function sampleCellMedianRgb(H, data, srcW, srcH, gx, gy, multiSample, out) {
+  if (!multiSample) return sampleCellPatchRgb(H, data, srcW, srcH, gx, gy, false, out);
+  const cross = [[0, 0], [0.14, 0], [-0.14, 0], [0, 0.14], [0, -0.14]];
   for (let i = 0; i < 5; i++) {
-    const pt = projectPoint(H, gx + 0.5 + CROSS_OFFSETS[i][0], gy + 0.5 + CROSS_OFFSETS[i][1]);
+    const pt = projectPoint(H, gx + 0.5 + cross[i][0], gy + 0.5 + cross[i][1]);
     if (!pt) return false;
     sampleRgbBilinear(data, srcW, srcH, pt.x, pt.y, tmpRgb);
     rsBuf[i] = tmpRgb[0];
@@ -484,6 +573,58 @@ function rgbDistSq(a, b) {
   const dg = a[1] - b[1];
   const db = a[2] - b[2];
   return dr * dr + dg * dg + db * db;
+}
+
+function invert3x3(m) {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const A = e * i - f * h;
+  const B = -(d * i - f * g);
+  const C = d * h - e * g;
+  const D = -(b * i - c * h);
+  const E = a * i - c * g;
+  const F = -(a * h - b * g);
+  const G = b * f - c * e;
+  const H = -(a * f - c * d);
+  const I = a * e - b * d;
+  const det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-5) return null;
+  const inv = 1 / det;
+  return [A * inv, D * inv, G * inv, B * inv, E * inv, H * inv, C * inv, F * inv, I * inv];
+}
+
+// Least-squares 3x3 RGB crosstalk unmixing matrix across all 8 measured calibration swatches
+function fitUnmixMatrix(normCentroids) {
+  const k = normCentroids[0];
+  const BBT = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const YBT = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let code = 0; code < 8; code++) {
+    const b = IDEAL_BITS[code];
+    const y0 = normCentroids[code][0] - k[0];
+    const y1 = normCentroids[code][1] - k[1];
+    const y2 = normCentroids[code][2] - k[2];
+    for (let r = 0; r < 3; r++) {
+      const yv = r === 0 ? y0 : (r === 1 ? y1 : y2);
+      for (let c = 0; c < 3; c++) {
+        BBT[r * 3 + c] += b[r] * b[c];
+        YBT[r * 3 + c] += yv * b[c];
+      }
+    }
+  }
+  const BBTinv = invert3x3(BBT);
+  if (!BBTinv) return null;
+  const M = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      M[r * 3 + c] = YBT[r * 3] * BBTinv[c] + YBT[r * 3 + 1] * BBTinv[3 + c] + YBT[r * 3 + 2] * BBTinv[6 + c];
+    }
+  }
+  return invert3x3(M);
+}
+
+function toYCbCr(r, g, b, out) {
+  out[0] = 0.299 * r + 0.587 * g + 0.114 * b;
+  out[1] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+  out[2] = 0.5 * r - 0.418688 * g - 0.081312 * b;
 }
 
 function estimateLocalBW(edgeSamples, fallbackK, fallbackW) {
@@ -516,6 +657,7 @@ function estimateLocalBW(edgeSamples, fallbackK, fallbackW) {
 
 function decodeWithGridSize(Hunit, gridSize, imageData) {
   const { width: srcW, height: srcH, data } = imageData;
+  const spec = PROFILE_BY_GRID.get(gridSize);
   const layout = getLayout(gridSize);
 
   const span = gridSize - FINDER_SIZE;
@@ -538,7 +680,7 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
   if (!H) return null;
 
   const approxSpanPx = Math.hypot(outerCorners[1].x - outerCorners[0].x, outerCorners[1].y - outerCorners[0].y);
-  const multiSample = (approxSpanPx / gridSize) >= 4.0;
+  const multiSample = (approxSpanPx / gridSize) >= 2.5;
 
   const colorSamples = [[], [], [], [], [], [], [], []];
   const calibRecords = [];
@@ -552,7 +694,7 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
   for (let i = 0; i < layout.calibCells.length; i++) {
     const c = layout.calibCells[i];
     const rgb = [0, 0, 0];
-    if (!sampleCellMedianRgb(H, data, srcW, srcH, c.x, c.y, multiSample, rgb)) return null;
+    if (!sampleCellPatchRgb(H, data, srcW, srcH, c.x, c.y, multiSample, rgb)) return null;
     colorSamples[c.code].push(rgb);
     calibRecords.push({ x: c.x, y: c.y, code: c.code, rgb });
     if (c.code === 0) edgeSamples[c.edge].k.push(rgb);
@@ -591,31 +733,71 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
   if (!(cG[1] > cG[0] + 0.14 && cG[1] > cG[2] + 0.14)) return null;
   if (!(cB[2] > cB[0] + 0.14 && cB[2] > cB[1] + 0.14)) return null;
 
-  const packetBytes = new Uint8Array(layout.packetSize);
+  // Build 3x3 least-squares crosstalk unmixing matrix + YCbCr centroid table
+  const unmix = fitUnmixMatrix(normCentroids);
+  const kNorm = normCentroids[0];
+  const yccCentroids = new Array(8);
+  for (let c = 0; c < 8; c++) {
+    const nc = normCentroids[c];
+    const ur = unmix
+      ? unmix[0] * (nc[0] - kNorm[0]) + unmix[1] * (nc[1] - kNorm[1]) + unmix[2] * (nc[2] - kNorm[2])
+      : nc[0];
+    const ug = unmix
+      ? unmix[3] * (nc[0] - kNorm[0]) + unmix[4] * (nc[1] - kNorm[1]) + unmix[5] * (nc[2] - kNorm[2])
+      : nc[1];
+    const ub = unmix
+      ? unmix[6] * (nc[0] - kNorm[0]) + unmix[7] * (nc[1] - kNorm[1]) + unmix[8] * (nc[2] - kNorm[2])
+      : nc[2];
+    const ycc = [0, 0, 0];
+    toYCbCr(ur, ug, ub, ycc);
+    yccCentroids[c] = ycc;
+  }
+
+  const sc = getRsScratch(spec);
+  const { wire, cwIn } = sc;
+  wire.fill(0);
+
   const coords = layout.dataCoords;
   const rgb = [0, 0, 0];
+  const ycc = [0, 0, 0];
   let bitPos = 0;
   let totalMargin = 0;
 
   for (let i = 0; i < layout.dataCells; i++) {
     const gx = coords[i * 2];
     const gy = coords[i * 2 + 1];
-    if (!sampleCellMedianRgb(H, data, srcW, srcH, gx, gy, multiSample, rgb)) return null;
+    if (!sampleCellPatchRgb(H, data, srcW, srcH, gx, gy, multiSample, rgb)) return null;
 
     getBW((gx + 0.5) / gridSize, (gy + 0.5) / gridSize, kLocal, wLocal);
     const nr = (rgb[0] - kLocal[0]) / Math.max(15, wLocal[0] - kLocal[0]);
     const ng = (rgb[1] - kLocal[1]) / Math.max(15, wLocal[1] - kLocal[1]);
     const nb = (rgb[2] - kLocal[2]) / Math.max(15, wLocal[2] - kLocal[2]);
 
+    let ur; let ug; let ub;
+    if (unmix) {
+      const dr = nr - kNorm[0];
+      const dg = ng - kNorm[1];
+      const db = nb - kNorm[2];
+      ur = unmix[0] * dr + unmix[1] * dg + unmix[2] * db;
+      ug = unmix[3] * dr + unmix[4] * dg + unmix[5] * db;
+      ub = unmix[6] * dr + unmix[7] * dg + unmix[8] * db;
+    } else {
+      ur = nr;
+      ug = ng;
+      ub = nb;
+    }
+
+    toYCbCr(ur, ug, ub, ycc);
+
     let bestCode = 0;
     let bestDist = Infinity;
     let secondDist = Infinity;
     for (let c = 0; c < 8; c++) {
-      const cent = normCentroids[c];
-      const dr = nr - cent[0];
-      const dg = ng - cent[1];
-      const db = nb - cent[2];
-      const d = dr * dr + dg * dg + db * db;
+      const cent = yccCentroids[c];
+      const dy = ycc[0] - cent[0];
+      const dcb = ycc[1] - cent[1];
+      const dcr = ycc[2] - cent[2];
+      const d = YCC_W_Y * dy * dy + YCC_W_C * (dcb * dcb + dcr * dcr);
       if (d < bestDist) {
         secondDist = bestDist;
         bestDist = d;
@@ -631,27 +813,54 @@ function decodeWithGridSize(Hunit, gridSize, imageData) {
 
     for (let b = 2; b >= 0; b--) {
       if ((bestCode >>> b) & 1) {
-        packetBytes[bitPos >>> 3] |= (1 << (7 - (bitPos & 7)));
+        wire[bitPos >>> 3] |= (1 << (7 - (bitPos & 7)));
       }
       bitPos++;
     }
   }
 
   // Undo deterministic whitening mask
-  xorWithMaskInPlace(packetBytes);
+  xorWithMaskInPlace(wire);
+
+  // De-interleave & RS decode all shortened codewords
+  const { rsCodewords: C, rsN: n, rsK: k, rsNsym: nsym, packetSize } = spec;
+  const packetBytes = new Uint8Array(packetSize);
+  let rsCorrectedBytes = 0;
+  let rsCodewordsFixed = 0;
+  let rsFailed = false;
+
+  for (let c = 0; c < C; c++) {
+    for (let i = 0; i < n; i++) {
+      cwIn[i] = wire[i * C + c];
+    }
+    const res = rsDecode(cwIn, nsym, packetBytes, c * k);
+    if (!res.ok) {
+      rsFailed = true;
+      break;
+    }
+    if (res.correctedBytes > 0) {
+      rsCorrectedBytes += res.correctedBytes;
+      rsCodewordsFixed++;
+    }
+  }
+
+  const centroids = rawCentroids.map(([r, g, b]) => [
+    Math.max(0, Math.min(255, Math.round(r))),
+    Math.max(0, Math.min(255, Math.round(g))),
+    Math.max(0, Math.min(255, Math.round(b))),
+  ]);
 
   return {
     mode: 'rgb-grid',
-    packetBytes,
+    packetBytes: rsFailed ? null : packetBytes,
     corners: outerCorners,
     gridSize,
-    profile: PROFILE_BY_GRID.get(gridSize).id,
-    centroids: rawCentroids.map(([r, g, b]) => [
-      Math.max(0, Math.min(255, Math.round(r))),
-      Math.max(0, Math.min(255, Math.round(g))),
-      Math.max(0, Math.min(255, Math.round(b))),
-    ]),
+    profile: spec.id,
+    centroids,
     confidence: totalMargin / layout.dataCells,
+    rsCorrectedBytes,
+    rsCodewordsFixed,
+    rsFailed,
   };
 }
 
@@ -667,16 +876,28 @@ export function detectFrame(imageData, options = {}) {
   const measuredFinderNorm = measureFinderWidthNorm(quad.Hunit, data, srcW, srcH);
   const gridCandidates = inferGridSizeOrder(measuredFinderNorm, options.gridSize, options.gridSizeHint);
 
+  let lastRsFail = null;
   for (let i = 0; i < gridCandidates.length; i++) {
     const decoded = decodeWithGridSize(quad.Hunit, gridCandidates[i], imageData);
     if (decoded) {
-      const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      return { ...decoded, decodeMs: t1 - t0 };
+      if (!decoded.rsFailed) {
+        const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        return { ...decoded, decodeMs: t1 - t0 };
+      }
+      lastRsFail = decoded;
     }
   }
 
   if (options.returnGeometryOnFail && !quad.hasPredicted && cornersWithinBounds(quad.refinedCenters, srcW, srcH, 0.01)) {
     const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (lastRsFail) {
+      return {
+        ...lastRsFail,
+        packetBytes: null,
+        gridSize: options.gridSizeHint ?? lastRsFail.gridSize,
+        decodeMs: t1 - t0,
+      };
+    }
     return {
       mode: 'rgb-grid',
       packetBytes: null,
@@ -685,6 +906,9 @@ export function detectFrame(imageData, options = {}) {
       profile: null,
       centroids: null,
       confidence: 0,
+      rsCorrectedBytes: 0,
+      rsCodewordsFixed: 0,
+      rsFailed: false,
       decodeMs: t1 - t0,
     };
   }

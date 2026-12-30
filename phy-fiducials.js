@@ -738,21 +738,47 @@ function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, d
   let x = cx;
   let y = cy;
   const maxR = Math.max(8, approxOuterPx * 0.95);
+  const perpSpread = Math.max(0.75, approxOuterPx * 0.06);
 
-  const traceOuterEdge = (dx, dy, thresh) => {
+  const traceOuterEdgeSingle = (ox, oy, dx, dy, thresh) => {
     let sawCavity = isHollow;
     let darkStart = null;
-    for (let r = 0; r <= maxR; r += 0.5) {
-      const lum = sampleGrayBilinear(data, srcW, srcH, x + dx * r, y + dy * r);
+    let prevLum = sampleGrayBilinear(data, srcW, srcH, ox, oy);
+    const step = 0.5;
+    for (let r = step; r <= maxR; r += step) {
+      const lum = sampleGrayBilinear(data, srcW, srcH, ox + dx * r, oy + dy * r);
+      const denom = lum - prevLum;
+      const interp = Math.abs(denom) > 1e-4
+        ? (r - step) + step * ((thresh - prevLum) / denom)
+        : r - step * 0.5;
       if (!sawCavity) {
-        if (lum >= thresh && r >= 0.5) sawCavity = true;
+        if (lum >= thresh) sawCavity = true;
       } else if (darkStart === null) {
-        if (lum < thresh) darkStart = r;
+        if (lum < thresh) darkStart = Math.max(0, interp);
       } else if (lum >= thresh) {
-        return { inner: darkStart, outer: r };
+        return { inner: darkStart, outer: Math.max(darkStart, interp) };
       }
+      prevLum = lum;
     }
     return null;
+  };
+
+  // Trace 3 parallel rays (offset -spread, 0, +spread along perpendicular axis) and average valid midpoints
+  const traceOuterEdge = (dx, dy, px, py, thresh) => {
+    let innerSum = 0;
+    let outerSum = 0;
+    let count = 0;
+    for (let k = -1; k <= 1; k++) {
+      const off = k * perpSpread;
+      const res = traceOuterEdgeSingle(x + px * off, y + py * off, dx, dy, thresh);
+      if (res) {
+        innerSum += res.inner;
+        outerSum += res.outer;
+        count++;
+      }
+    }
+    if (count === 0) return null;
+    return { inner: innerSum / count, outer: outerSum / count };
   };
 
   for (let iter = 0; iter < 3; iter++) {
@@ -771,10 +797,10 @@ function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, d
     if (maxLum - minLum < 25) break;
     const thresh = (minLum + maxLum) * 0.5;
 
-    const uNeg = traceOuterEdge(-dirU.x, -dirU.y, thresh);
-    const uPos = traceOuterEdge(dirU.x, dirU.y, thresh);
-    const vNeg = traceOuterEdge(-dirV.x, -dirV.y, thresh);
-    const vPos = traceOuterEdge(dirV.x, dirV.y, thresh);
+    const uNeg = traceOuterEdge(-dirU.x, -dirU.y, dirV.x, dirV.y, thresh);
+    const uPos = traceOuterEdge(dirU.x, dirU.y, dirV.x, dirV.y, thresh);
+    const vNeg = traceOuterEdge(-dirV.x, -dirV.y, dirU.x, dirU.y, thresh);
+    const vPos = traceOuterEdge(dirV.x, dirV.y, dirU.x, dirU.y, thresh);
 
     let shiftU = 0;
     let shiftV = 0;
@@ -789,6 +815,7 @@ function refineFinderCenter(data, srcW, srcH, cx, cy, approxOuterPx, isHollow, d
 
     x += dirU.x * shiftU + dirV.x * shiftV;
     y += dirU.y * shiftU + dirV.y * shiftV;
+    if (Math.abs(shiftU) < 0.04 && Math.abs(shiftV) < 0.04) break;
   }
   return { x, y };
 }
@@ -801,6 +828,17 @@ export function cornersWithinBounds(corners, srcW, srcH, marginFrac = 0.04) {
     const p = corners[i];
     if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
     if (p.x < -mx || p.x > srcW + mx || p.y < -my || p.y > srcH + my) return false;
+  }
+  return true;
+}
+
+function isConvexRefinedQuad(pts) {
+  for (let i = 0; i < 4; i++) {
+    const p0 = pts[i];
+    const p1 = pts[(i + 1) % 4];
+    const p2 = pts[(i + 2) % 4];
+    const c = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+    if (c <= 0) return false;
   }
   return true;
 }
@@ -844,7 +882,9 @@ export function findFiducialQuad(imageData, options = {}) {
     return refineFinderCenter(data, srcW, srcH, pt.x, pt.y, pt.approxOuterPx, pt.isHollow, dirU, dirV);
   });
 
-  if (!cornersWithinBounds(refinedCenters, srcW, srcH, 0.01)) return null;
+  if (!cornersWithinBounds(refinedCenters, srcW, srcH, 0.01) || !isConvexRefinedQuad(refinedCenters)) {
+    return null;
+  }
 
   const Hunit = computeHomography(
     [

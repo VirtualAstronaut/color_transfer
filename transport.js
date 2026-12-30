@@ -4,21 +4,27 @@
  * Completely independent of pixels, canvases, cameras, or modulation schemes.
  * Exchanges strictly binary Uint8Array packets with any Layer-2 PHY module.
  *
- * Packet format (fixed length = 9 + N bytes):
- *   [transferId: 2B][seed: 2B][degree: 1B][payload: N bytes][crc32: 4B]
+ * Packet format v2 (fixed length = 10 + N bytes):
+ *   [transferId: 2B][verFlags: 1B][idField: 2B][degree: 1B][payload: N bytes][crc32: 4B]
  *
- * Reserved control packets use degree === 0x00 and carry serialized metadata:
- *   seed = (metaChunkIndex << 8) | metaChunkCount
- *   payload = [totalMetaLen: 2B][metadata slice: up to N-2 bytes][zero pad]
+ * verFlags = (PROTOCOL_VERSION << 4) | packetType:
+ *   0x20 (PKT_TYPE_META):       idField = (metaChunkIndex << 8) | metaChunkCount, degree = 0
+ *   0x21 (PKT_TYPE_SYSTEMATIC): idField = blockIndex (0..K-1), degree = 1
+ *   0x22 (PKT_TYPE_REPAIR):     idField = seed (uint16), degree = 1..255
  */
 
-export const PACKET_HEADER_SIZE = 5;
+export const PROTOCOL_VERSION = 2;
+export const PKT_TYPE_META = 0;
+export const PKT_TYPE_SYSTEMATIC = 1;
+export const PKT_TYPE_REPAIR = 2;
+
+export const PACKET_HEADER_SIZE = 6;
 export const PACKET_TRAILER_SIZE = 4;
-export const PACKET_OVERHEAD = PACKET_HEADER_SIZE + PACKET_TRAILER_SIZE; // 9 bytes
+export const PACKET_OVERHEAD = PACKET_HEADER_SIZE + PACKET_TRAILER_SIZE; // 10 bytes
 
 const METADATA_MAGIC_0 = 0x4f; // 'O'
 const METADATA_MAGIC_1 = 0x54; // 'T'
-const METADATA_VERSION = 1;
+const METADATA_VERSION = 2;
 const FLAG_GZIP = 0x01;
 const METADATA_FIXED_SIZE = 54;
 const MAX_DEGREE = 255;
@@ -445,12 +451,14 @@ function deserializeMetadata(buf) {
   };
 }
 
-function wrapPacket(transferId, seed, degree, payloadBytes) {
+function wrapPacket(transferId, packetType, idField, degree, payloadBytes) {
   const packet = new Uint8Array(PACKET_OVERHEAD + payloadBytes.length);
   const dv = new DataView(packet.buffer);
+  const verFlags = ((PROTOCOL_VERSION & 0x0f) << 4) | (packetType & 0x0f);
   dv.setUint16(0, transferId & 0xffff, false);
-  dv.setUint16(2, seed & 0xffff, false);
-  dv.setUint8(4, degree & 0xff);
+  dv.setUint8(2, verFlags);
+  dv.setUint16(3, idField & 0xffff, false);
+  dv.setUint8(5, degree & 0xff);
   packet.set(payloadBytes, PACKET_HEADER_SIZE);
   const checksum = crc32(packet, 0, PACKET_HEADER_SIZE + payloadBytes.length);
   dv.setUint32(PACKET_HEADER_SIZE + payloadBytes.length, checksum, false);
@@ -478,9 +486,9 @@ function xorInto(target, source) {
  * @param {number} params.compressedSize
  * @param {number} params.payloadBytes
  * @param {number} params.fps
- * @param {number} [params.overheadFactor=1.18]
+ * @param {number} [params.overheadFactor=1.05]
  */
-export function estimateTransfer({ compressedSize, payloadBytes, fps, overheadFactor = 1.18 }) {
+export function estimateTransfer({ compressedSize, payloadBytes, fps, overheadFactor = 1.05 }) {
   const blockCount = compressedSize === 0 ? 0 : Math.ceil(compressedSize / payloadBytes);
   const metaChunks = 1;
   const metaInterval = Math.max(4, Math.min(12, Math.round(Math.max(1, blockCount) / 4)));
@@ -523,6 +531,7 @@ export class FountainEncoder {
     this._metaInterval = 8;
     this._frameCount = 0;
     this._dataCount = 0;
+    this._sysIndex = 0;
     this._nextSeed = init.seedOffset;
     this._nextMetaIdx = 0;
     this._initialMetaRemaining = 0;
@@ -636,6 +645,7 @@ export class FountainEncoder {
     this._nextMetaIdx = 0;
     this._frameCount = 0;
     this._dataCount = 0;
+    this._sysIndex = 0;
     this._nextSeed = this._seedOffset;
   }
 
@@ -653,12 +663,14 @@ export class FountainEncoder {
       sha256Hex: this.sha256Hex,
       frameCount: this._frameCount,
       dataCount: this._dataCount,
+      protocolVersion: PROTOCOL_VERSION,
     };
   }
 
   reset() {
     this._frameCount = 0;
     this._dataCount = 0;
+    this._sysIndex = 0;
     this._nextSeed = this._seedOffset;
     this._nextMetaIdx = 0;
     this._initialMetaRemaining = this._metaChunks.length;
@@ -666,9 +678,12 @@ export class FountainEncoder {
   }
 
   /**
-   * Emits the next encoded packet (control metadata or LT fountain data droplet).
-   * @param {number} payloadBytes Number of payload bytes (excluding 9B header/CRC overhead)
-   * @returns {Uint8Array} Exact packet of length (9 + payloadBytes)
+   * Emits the next encoded packet:
+   *   - Control metadata packet (PKT_TYPE_META)
+   *   - Phase 1 Systematic raw source block 0..K-1 (PKT_TYPE_SYSTEMATIC, degree=1)
+   *   - Phase 2+ Robust Soliton LT repair droplet (PKT_TYPE_REPAIR, degree=1..255)
+   * @param {number} payloadBytes Number of payload bytes (excluding 10B header/CRC overhead)
+   * @returns {Uint8Array} Exact packet of length (10 + payloadBytes)
    */
   nextPacket(payloadBytes) {
     if (this._blockSize === null) {
@@ -688,12 +703,13 @@ export class FountainEncoder {
       this._nextMetaIdx = (chunkIdx + 1) % metaCount;
       if (emitInitialMeta) this._initialMetaRemaining--;
 
-      const seed = ((chunkIdx & 0xff) << 8) | (metaCount & 0xff);
-      const packet = wrapPacket(this.transferId, seed, 0, this._metaChunks[chunkIdx]);
+      const idField = ((chunkIdx & 0xff) << 8) | (metaCount & 0xff);
+      const packet = wrapPacket(this.transferId, PKT_TYPE_META, idField, 0, this._metaChunks[chunkIdx]);
       this.lastPacketInfo = {
         type: 'meta',
+        phase: 'meta',
         frameIndex: this._frameCount++,
-        seed,
+        seed: idField,
         degree: 0,
         metaChunkIndex: chunkIdx,
         metaChunkCount: metaCount,
@@ -702,6 +718,25 @@ export class FountainEncoder {
       return packet;
     }
 
+    // Phase 1: Systematic Pass (blocks 0 .. min(K, 65536) - 1 emitted once in order)
+    const sysLimit = Math.min(this._blockCount, 65536);
+    if (this._sysIndex < sysLimit) {
+      const blockIndex = this._sysIndex++;
+      const packet = wrapPacket(this.transferId, PKT_TYPE_SYSTEMATIC, blockIndex, 1, this._blocks[blockIndex]);
+      this._dataCount++;
+      this.lastPacketInfo = {
+        type: 'data',
+        phase: 'systematic',
+        frameIndex: this._frameCount++,
+        blockIndex,
+        seed: blockIndex,
+        degree: 1,
+        indices: [blockIndex],
+      };
+      return packet;
+    }
+
+    // Phase 2+: Robust Soliton LT repair droplets
     const seed = this._nextSeed & 0xffff;
     this._nextSeed = (this._nextSeed + 1) & 0xffff;
 
@@ -714,10 +749,11 @@ export class FountainEncoder {
       xorInto(payload, this._blocks[indices[i]]);
     }
 
-    const packet = wrapPacket(this.transferId, seed, degree, payload);
+    const packet = wrapPacket(this.transferId, PKT_TYPE_REPAIR, seed, degree, payload);
     this._dataCount++;
     this.lastPacketInfo = {
       type: 'data',
+      phase: 'repair',
       frameIndex: this._frameCount++,
       seed,
       degree,
@@ -743,6 +779,7 @@ export class FountainDecoder {
     this._blockToDroplets = null;
     this._bufferedDroplets = new Set();
     this._seenSeeds = new Set();
+    this._seenSystematic = new Set();
     this._preMetaDroplets = new Map();
     this._pendingMeta = new Map();
     this._completedTransferIds = new Set();
@@ -753,9 +790,12 @@ export class FountainDecoder {
 
     // Telemetry counters
     this.crcErrors = 0;
+    this.versionErrors = 0;
     this.validPackets = 0;
     this.metaPackets = 0;
     this.duplicatePackets = 0;
+    this.systematicPackets = 0;
+    this.repairPackets = 0;
     this.uniqueDataPackets = 0;
     this.uniqueDataBytes = 0;
     this.lastTransferStartMs = null;
@@ -776,9 +816,12 @@ export class FountainDecoder {
       verified: this._verified,
       file: this._file,
       crcErrors: this.crcErrors,
+      versionErrors: this.versionErrors,
       validPackets: this.validPackets,
       metaPackets: this.metaPackets,
       duplicatePackets: this.duplicatePackets,
+      systematicPackets: this.systematicPackets,
+      repairPackets: this.repairPackets,
       uniqueDataPackets: this.uniqueDataPackets,
       uniqueDataBytes: this.uniqueDataBytes,
     };
@@ -814,9 +857,12 @@ export class FountainDecoder {
     this._file = null;
     this._finalizing = null;
     this._seenSeeds.clear();
+    this._seenSystematic.clear();
     this._bufferedDroplets.clear();
     this._preMetaDroplets.clear();
     this.duplicatePackets = 0;
+    this.systematicPackets = 0;
+    this.repairPackets = 0;
     this.uniqueDataPackets = 0;
     this.uniqueDataBytes = 0;
     this.lastTransferStartMs = performance.now();
@@ -829,20 +875,23 @@ export class FountainDecoder {
       this._blockToDroplets[i] = new Set();
     }
 
-    // Drain any droplets captured before metadata finished arriving
-    for (const [seed, entry] of savedPreMeta.entries()) {
-      if (entry.payload.length === metadata.blockSize) {
-        this._absorbDroplet(seed, entry.degree, entry.payload);
+    // Drain any packets captured before metadata finished arriving
+    for (const entry of savedPreMeta.values()) {
+      if (entry.payload.length !== metadata.blockSize) continue;
+      if (entry.pktType === PKT_TYPE_SYSTEMATIC) {
+        this._absorbSystematic(entry.idField, entry.payload);
+      } else {
+        this._absorbDroplet(entry.idField, entry.degree, entry.payload);
       }
     }
   }
 
-  _handleMetaPacket(transferId, seed, payload) {
+  _handleMetaPacket(transferId, idField, payload) {
     if (payload.length < 2) {
       return { ok: false, reason: 'invalid_meta' };
     }
-    const chunkIndex = (seed >>> 8) & 0xff;
-    const chunkCount = seed & 0xff;
+    const chunkIndex = (idField >>> 8) & 0xff;
+    const chunkCount = idField & 0xff;
     if (chunkCount === 0 || chunkIndex >= chunkCount) {
       return { ok: false, reason: 'invalid_meta' };
     }
@@ -854,12 +903,9 @@ export class FountainDecoder {
       return { ok: false, reason: 'invalid_meta' };
     }
 
-    // Already active transfer with metadata locked in
     if (this.transferId === transferId && this.metadata) {
       return { ok: true, alreadyHave: true };
     }
-
-    // Ignore repeats of an already completed transfer unless user explicitly resets
     if (this._isComplete && this.transferId === transferId) {
       return { ok: true, alreadyHave: true };
     }
@@ -903,7 +949,6 @@ export class FountainDecoder {
       return { ok: false, reason: 'invalid_meta' };
     }
 
-    // Sanity check metadata payload block size matches actual packet size
     if (meta.blockCount > 0 && meta.blockSize !== payload.length) {
       this._pendingMeta.delete(transferId);
       return { ok: false, reason: 'invalid_meta' };
@@ -913,6 +958,62 @@ export class FountainDecoder {
     const preservePreMeta = this.transferId === transferId && this.metadata === null;
     this._initSession(transferId, meta, preservePreMeta);
     return { ok: true, assembled: true };
+  }
+
+  _resolveAndPeel(startIdx, startData) {
+    const queue = [{ idx: startIdx, data: startData }];
+
+    while (queue.length > 0) {
+      const { idx, data } = queue.shift();
+      if (this._decoded[idx]) continue;
+
+      this._decoded[idx] = 1;
+      this._blocks[idx] = data;
+      this._receivedCount++;
+
+      const dependents = this._blockToDroplets[idx];
+      if (dependents.size === 0) continue;
+
+      const list = Array.from(dependents);
+      dependents.clear();
+
+      for (let i = 0; i < list.length; i++) {
+        const droplet = list[i];
+        if (!droplet.indices.has(idx)) continue;
+        xorInto(droplet.data, data);
+        droplet.indices.delete(idx);
+
+        if (droplet.indices.size === 0) {
+          this._bufferedDroplets.delete(droplet);
+        } else if (droplet.indices.size === 1) {
+          this._bufferedDroplets.delete(droplet);
+          const nextIdx = droplet.indices.values().next().value;
+          droplet.indices.delete(nextIdx);
+          this._blockToDroplets[nextIdx].delete(droplet);
+          if (!this._decoded[nextIdx]) {
+            queue.push({ idx: nextIdx, data: droplet.data });
+          }
+        }
+      }
+    }
+  }
+
+  _absorbSystematic(blockIndex, payload) {
+    const k = this.metadata.blockCount;
+    if (k === 0 || blockIndex >= k) return 'invalid_block';
+
+    if (this._seenSystematic.has(blockIndex) || this._decoded[blockIndex]) {
+      this.duplicatePackets++;
+      return 'duplicate';
+    }
+    this._seenSystematic.add(blockIndex);
+
+    this.systematicPackets++;
+    this.uniqueDataPackets++;
+    this.uniqueDataBytes += payload.length;
+
+    this._resolveAndPeel(blockIndex, payload.slice());
+    return 'ok';
   }
 
   _absorbDroplet(seed, degree, payload) {
@@ -938,6 +1039,7 @@ export class FountainDecoder {
       }
     }
 
+    this.repairPackets++;
     this.uniqueDataPackets++;
     this.uniqueDataBytes += payload.length;
 
@@ -945,51 +1047,14 @@ export class FountainDecoder {
       return 'redundant';
     }
 
-    const queue = [];
     if (remaining.size === 1) {
       const loneIdx = remaining.values().next().value;
-      queue.push({ idx: loneIdx, data: work });
+      this._resolveAndPeel(loneIdx, work);
     } else {
       const droplet = { indices: remaining, data: work };
       this._bufferedDroplets.add(droplet);
       for (const idx of remaining) {
         this._blockToDroplets[idx].add(droplet);
-      }
-    }
-
-    // Iterative belief-propagation (peeling) loop
-    while (queue.length > 0) {
-      const { idx, data } = queue.shift();
-      if (this._decoded[idx]) continue;
-
-      this._decoded[idx] = 1;
-      this._blocks[idx] = data;
-      this._receivedCount++;
-
-      const dependents = this._blockToDroplets[idx];
-      if (dependents.size === 0) continue;
-
-      // Snapshot because we mutate sets while iterating
-      const list = Array.from(dependents);
-      dependents.clear();
-
-      for (let i = 0; i < list.length; i++) {
-        const droplet = list[i];
-        if (!droplet.indices.has(idx)) continue;
-        xorInto(droplet.data, data);
-        droplet.indices.delete(idx);
-
-        if (droplet.indices.size === 0) {
-          this._bufferedDroplets.delete(droplet);
-        } else if (droplet.indices.size === 1) {
-          this._bufferedDroplets.delete(droplet);
-          const nextIdx = droplet.indices.values().next().value;
-          droplet.indices.delete(nextIdx);
-          this._blockToDroplets[nextIdx].delete(droplet);
-          if (!this._decoded[nextIdx]) {
-            queue.push({ idx: nextIdx, data: droplet.data });
-          }
-        }
       }
     }
 
@@ -1059,7 +1124,8 @@ export class FountainDecoder {
   }
 
   /**
-   * Validates CRC-32, parses framing, runs peeling decoder, and verifies SHA-256 on completion.
+   * Validates CRC-32 and protocol version nibble, parses framing, handles systematic
+   * blocks and LT repair droplets with peeling, and verifies SHA-256 on completion.
    * @param {Uint8Array} packetBytes
    * @returns {Promise<object>}
    */
@@ -1079,16 +1145,27 @@ export class FountainDecoder {
     }
 
     const transferId = dv.getUint16(0, false);
-    const seed = dv.getUint16(2, false);
-    const degree = dv.getUint8(4);
+    const verFlags = dv.getUint8(2);
+    const version = (verFlags >>> 4) & 0x0f;
+    const pktType = verFlags & 0x0f;
+    if (version !== PROTOCOL_VERSION || pktType > PKT_TYPE_REPAIR) {
+      this.versionErrors++;
+      return this._result({ accepted: false, reason: 'version_mismatch' });
+    }
+
+    const idField = dv.getUint16(3, false);
+    const degree = dv.getUint8(5);
     const payload = packetBytes.subarray(PACKET_HEADER_SIZE, PACKET_HEADER_SIZE + payloadLen);
 
     this.validPackets++;
 
     // Control packet (metadata)
-    if (degree === 0) {
+    if (pktType === PKT_TYPE_META) {
+      if (degree !== 0) {
+        return this._result({ accepted: false, type: 'meta', reason: 'invalid_meta' });
+      }
       this.metaPackets++;
-      const metaRes = this._handleMetaPacket(transferId, seed, payload);
+      const metaRes = this._handleMetaPacket(transferId, idField, payload);
       if (!metaRes.ok) {
         return this._result({ accepted: false, type: 'meta', reason: metaRes.reason });
       }
@@ -1109,7 +1186,7 @@ export class FountainDecoder {
       return this._result({ accepted: true, duplicate: true, type: 'data', reason: 'already_complete' });
     }
 
-    // Data droplet before metadata has arrived (supports mid-stream join!)
+    // Data packet before metadata has arrived (supports mid-stream join!)
     if (this.metadata === null) {
       if (this.transferId === null) {
         this.transferId = transferId;
@@ -1118,17 +1195,17 @@ export class FountainDecoder {
       if (transferId !== this.transferId) {
         return this._result({ accepted: false, type: 'data', reason: 'wrong_transfer' });
       }
-      if (this._preMetaDroplets.has(seed)) {
+      const key = ((pktType & 0x0f) << 16) | idField;
+      if (this._preMetaDroplets.has(key)) {
         this.duplicatePackets++;
         return this._result({ accepted: true, duplicate: true, type: 'data', reason: 'duplicate' });
       }
       if (this._preMetaDroplets.size < MAX_PRE_META_DROPLETS) {
-        this._preMetaDroplets.set(seed, { degree, payload: payload.slice() });
+        this._preMetaDroplets.set(key, { pktType, idField, degree, payload: payload.slice() });
       }
       return this._result({ accepted: true, type: 'data', reason: 'buffered_pre_meta' });
     }
 
-    // Ignore packets belonging to a different transferId unless metadata switches us
     if (transferId !== this.transferId) {
       return this._result({ accepted: false, type: 'data', reason: 'wrong_transfer' });
     }
@@ -1137,7 +1214,14 @@ export class FountainDecoder {
       return this._result({ accepted: false, type: 'data', reason: 'size_mismatch' });
     }
 
-    const status = this._absorbDroplet(seed, degree, payload);
+    const status = pktType === PKT_TYPE_SYSTEMATIC
+      ? this._absorbSystematic(idField, payload)
+      : this._absorbDroplet(idField, degree, payload);
+
+    if (status === 'invalid_block') {
+      return this._result({ accepted: false, type: 'data', reason: status });
+    }
+
     if (this._receivedCount >= this.metadata.blockCount && !this._isComplete) {
       await this._finalize();
     }
