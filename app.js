@@ -1,8 +1,12 @@
 /**
  * Layer 3: Application Controller (app.js)
  *
- * Connects Layer 1 (transport.js) and Layer 2 (phy-rgb-grid.js) strictly via
- * binary Uint8Array packets so the PHY module can be replaced cleanly later.
+ * Connects Layer 1 (transport.js) with pluggable Layer 2 modems strictly over
+ * binary Uint8Array packets:
+ *   - phy-rgb-grid.js (8-color RGB grid, 3 solid + 1 hollow BR)
+ *   - phy-ofdm-2d.js  (2D FFT/OFDM QPSK wave modem, 1 solid TL + 3 hollow)
+ *
+ * Receive mode auto-detects which PHY modulation is on screen in a single pass.
  */
 
 import {
@@ -12,13 +16,20 @@ import {
   estimateTransfer,
   supportsGzip,
 } from './transport.js';
+import { findFiducialQuad } from './phy-fiducials.js';
+import * as phyRgb from './phy-rgb-grid.js';
+import * as phyOfdm from './phy-ofdm-2d.js';
 
-import * as phy from './phy-rgb-grid.js';
+const PHY_MODULES = {
+  'rgb-grid': phyRgb,
+  'ofdm-2d': phyOfdm,
+};
+
+const MIN_RX_SCAN_INTERVAL_MS = 33; // Cap active camera decoding at ~30 FPS to avoid thermal throttling
 
 const $ = (id) => document.getElementById(id);
 
 const els = {
-  // Header / tabs
   offlineDot: $('offline-dot'),
   offlineLabel: $('offline-label'),
   tabSend: $('tab-send'),
@@ -26,30 +37,37 @@ const els = {
   panelSend: $('panel-send'),
   panelReceive: $('panel-receive'),
 
-  // Send controls
+  // Send primary
   dropzone: $('dropzone'),
   fileInput: $('file-input'),
   fileSummary: $('file-summary'),
   sendFilename: $('send-filename'),
+  sendFileSub: $('send-file-sub'),
   clearFileBtn: $('clear-file-btn'),
-  sendOrigSize: $('send-orig-size'),
-  sendWireSize: $('send-wire-size'),
-  sendBlockCount: $('send-block-count'),
-  sendTransferId: $('send-transfer-id'),
-  sendSha256: $('send-sha256'),
+  sendStartBtn: $('send-start-btn'),
+  sendPauseBtn: $('send-pause-btn'),
+  sendStopBtn: $('send-stop-btn'),
+  estTime: $('est-time'),
+  estRate: $('est-rate'),
+  activePhySummary: $('active-phy-summary'),
+  sendNotice: $('send-notice'),
+
+  // Send settings drawer
+  sendSettingsMeta: $('send-settings-meta'),
+  phyBtns: Array.from(document.querySelectorAll('.seg-btn[data-phy]')),
+  phyCapacity: $('phy-capacity'),
+  densityBlock: $('density-block'),
   densityBtns: Array.from(document.querySelectorAll('.seg-btn[data-profile]')),
-  densityCapacity: $('density-capacity'),
   fpsSlider: $('fps-slider'),
   fpsReadout: $('fps-readout'),
   gzipToggle: $('gzip-toggle'),
   gzipStatus: $('gzip-status'),
-  estTime: $('est-time'),
-  estRate: $('est-rate'),
+  sendDetailKv: $('send-detail-kv'),
+  sendBlockCount: $('send-block-count'),
   estFrames: $('est-frames'),
-  sendStartBtn: $('send-start-btn'),
-  sendPauseBtn: $('send-pause-btn'),
-  sendStopBtn: $('send-stop-btn'),
-  sendNotice: $('send-notice'),
+  sendTransferId: $('send-transfer-id'),
+  sendWireSize: $('send-wire-size'),
+  sendSha256: $('send-sha256'),
 
   // Emitter stage
   emitterFrame: $('emitter-frame'),
@@ -58,17 +76,11 @@ const els = {
   expandCloseBtn: $('expand-close-btn'),
   expandPauseBtn: $('expand-pause-btn'),
   expandFrameLabel: $('expand-frame-label'),
-  txFrame: $('tx-frame'),
-  txPacketInfo: $('tx-packet-info'),
-  txFps: $('tx-fps'),
-  txElapsed: $('tx-elapsed'),
+  txStatusLine: $('tx-status-line'),
 
-  // Receive controls & viewport
-  rxStartBtn: $('rx-start-btn'),
-  rxStopBtn: $('rx-stop-btn'),
-  rxSwitchBtn: $('rx-switch-btn'),
+  // Receive primary
+  rxToggleBtn: $('rx-toggle-btn'),
   rxResetBtn: $('rx-reset-btn'),
-  rxImageInput: $('rx-image-input'),
   rxStatus: $('rx-status'),
   rxNotice: $('rx-notice'),
   rxViewport: $('rx-viewport'),
@@ -77,33 +89,39 @@ const els = {
   rxGridBadge: $('rx-grid-badge'),
   rxEmpty: $('rx-empty'),
   rxEmptyText: $('rx-empty-text'),
-
-  // Telemetry & completion
+  rxIncomingFile: $('rx-incoming-file'),
+  rxPctLabel: $('rx-pct-label'),
+  rxProgressBar: $('rx-progress-bar'),
+  rxProgressFill: $('rx-progress-fill'),
   rxTelemetry: $('rx-telemetry'),
   rxFpsLabel: $('rx-fps-label'),
   rxFps: $('rx-fps'),
-  rxDecodeMs: $('rx-decode-ms'),
   rxPpsLabel: $('rx-pps-label'),
   rxPps: $('rx-pps'),
-  rxCrcStats: $('rx-crc-stats'),
-  rxPct: $('rx-pct'),
-  rxBlocks: $('rx-blocks'),
   rxKbpsLabel: $('rx-kbps-label'),
   rxKbps: $('rx-kbps'),
-  rxDupes: $('rx-dupes'),
-  rxIncomingFile: $('rx-incoming-file'),
-  rxTransferId: $('rx-transfer-id'),
-  rxProgressBar: $('rx-progress-bar'),
-  rxProgressFill: $('rx-progress-fill'),
-  rxSwatches: Array.from(document.querySelectorAll('#rx-swatches .swatch')),
+
+  // Completion card
   rxComplete: $('rx-complete'),
   rxVerifyBadge: $('rx-verify-badge'),
   rxFileName: $('rx-file-name'),
-  rxFileMeta: $('rx-file-meta'),
+  rxFileStats: $('rx-file-stats'),
+  rxFileHash: $('rx-file-hash'),
   rxSaveBtn: $('rx-save-btn'),
-};
 
-// --- Shared Formatting Helpers ---
+  // Diagnostics & tools drawer
+  rxDetailsMeta: $('rx-details-meta'),
+  rxSwitchBtn: $('rx-switch-btn'),
+  rxImageInput: $('rx-image-input'),
+  rxModeVal: $('rx-mode-val'),
+  rxBlocks: $('rx-blocks'),
+  rxDecodeMs: $('rx-decode-ms'),
+  rxReadsPps: $('rx-reads-pps'),
+  rxCrcStats: $('rx-crc-stats'),
+  rxDupes: $('rx-dupes'),
+  rxTransferId: $('rx-transfer-id'),
+  rxSwatches: Array.from(document.querySelectorAll('#rx-swatches .swatch')),
+};
 
 function formatBytes(n) {
   if (!Number.isFinite(n) || n < 0) return '0 B';
@@ -131,15 +149,27 @@ function showNotice(el, msg) {
   el.hidden = false;
 }
 
-function getPayloadBytes(profile) {
-  return phy.getPacketSize(profile) - PACKET_OVERHEAD;
+function activeTxPhy() {
+  return PHY_MODULES[state.phyId] || phyRgb;
 }
 
-// --- Application State ---
+function activeTxProfile() {
+  return state.phyId === 'ofdm-2d' ? 'standard' : state.profile;
+}
+
+function getPayloadBytes() {
+  return activeTxPhy().getPacketSize(activeTxProfile()) - PACKET_OVERHEAD;
+}
+
+function modeBadgeText(mode, gridSize) {
+  if (mode === 'ofdm-2d') return `OFDM ${gridSize || 64}×${gridSize || 64}`;
+  return `RGB ${gridSize || 48}×${gridSize || 48}`;
+}
 
 const state = {
   mode: 'send',
-  profile: phy.PHY_INFO.defaultProfile,
+  phyId: 'rgb-grid',
+  profile: phyRgb.PHY_INFO.defaultProfile,
   fps: Number(els.fpsSlider.value) || 10,
   gzip: supportsGzip(),
 
@@ -147,11 +177,9 @@ const state = {
   selectedFile: null,
   rawFileBytes: null,
   encoder: null,
-  txStatus: 'idle', // 'idle' | 'playing' | 'paused'
+  txStatus: 'idle',
   txRafId: null,
   txLastEmitMs: 0,
-  txStartMs: 0,
-  txPausedElapsedMs: 0,
   txFrameTimes: [],
   txFramesSent: 0,
 
@@ -161,26 +189,28 @@ const state = {
   rxRunning: false,
   rxRafId: null,
   rxProcessing: false,
+  rxLastScanAt: 0,
   rxCaptureCanvas: document.createElement('canvas'),
   rxCaptureCtx: null,
   rxDevices: [],
   rxDeviceIdx: 0,
   rxScanTimes: [],
   rxValidTimes: [],
+  rxUniqueDataTimes: [],
   rxUniqueBytesWindow: [],
   rxDecodeMsWindow: [],
   rxTotalDecodeMs: 0,
   rxTotalDecodeCount: 0,
   rxLastDecodeMs: 0,
-  rxLastOverlayAt: 0,
+  rxLockedMode: null,
+  rxLockedGridSize: null,
   rxCompletedBlobUrl: null,
   rxCompletedFile: null,
   rxCompletedSnapshot: null,
-  rxLastTransferId: null,
 };
 state.rxCaptureCtx = state.rxCaptureCanvas.getContext('2d', { willReadFrequently: true });
 
-// --- Service Worker Registration ---
+// --- Service Worker ---
 
 async function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) {
@@ -193,19 +223,15 @@ async function registerServiceWorker() {
       const isReady = Boolean(navigator.serviceWorker.controller || reg.active);
       els.offlineDot.classList.toggle('ready', isReady);
       els.offlineDot.classList.toggle('warn', !isReady);
-      if (isReady) {
-        els.offlineLabel.textContent = navigator.onLine ? 'Offline Ready' : 'Offline';
-      } else {
-        els.offlineLabel.textContent = 'Caching…';
-      }
+      els.offlineLabel.textContent = isReady
+        ? (navigator.onLine ? 'Offline Ready' : 'Offline')
+        : 'Caching…';
     };
-    const watchWorker = (worker) => {
-      if (worker) worker.addEventListener('statechange', updateStatus);
-    };
+    const watch = (w) => { if (w) w.addEventListener('statechange', updateStatus); };
     updateStatus();
-    watchWorker(reg.installing);
-    watchWorker(reg.waiting);
-    reg.addEventListener('updatefound', () => watchWorker(reg.installing));
+    watch(reg.installing);
+    watch(reg.waiting);
+    reg.addEventListener('updatefound', () => watch(reg.installing));
     navigator.serviceWorker.addEventListener('controllerchange', updateStatus);
     navigator.serviceWorker.ready.then(updateStatus).catch(() => {});
     window.addEventListener('online', updateStatus);
@@ -216,7 +242,7 @@ async function registerServiceWorker() {
   }
 }
 
-// --- Tab Navigation ---
+// --- Tabs ---
 
 function setMode(mode) {
   state.mode = mode === 'receive' ? 'receive' : 'send';
@@ -228,9 +254,7 @@ function setMode(mode) {
 
   if (isSend) {
     stopCamera();
-    if (els.emitterFrame.classList.contains('expanded')) {
-      els.emitterFrame.classList.remove('expanded');
-    }
+    els.emitterFrame.classList.remove('expanded');
   } else if (state.txStatus === 'playing') {
     pauseSending();
   }
@@ -242,24 +266,31 @@ els.tabReceive.addEventListener('click', () => setMode('receive'));
 
 // --- SEND MODE ---
 
-function updateDensityUI() {
-  const payloadBytes = getPayloadBytes(state.profile);
-  els.densityCapacity.textContent = `${payloadBytes} B/pkt`;
+function updateSettingsUI() {
+  const isOfdm = state.phyId === 'ofdm-2d';
+  const payloadBytes = getPayloadBytes();
+  els.phyCapacity.textContent = `${payloadBytes} B/pkt`;
+  els.densityBlock.hidden = isOfdm;
+
+  for (const btn of els.phyBtns) {
+    btn.classList.toggle('active', btn.dataset.phy === state.phyId);
+  }
   for (const btn of els.densityBtns) {
     btn.classList.toggle('active', btn.dataset.profile === state.profile);
   }
-  updateEstimateUI();
-}
 
-function updateEstimateUI() {
-  const payloadBytes = getPayloadBytes(state.profile);
-  const rawKBps = (payloadBytes * state.fps) / 1024;
+  const phyLabel = isOfdm
+    ? 'OFDM 64×64'
+    : `RGB ${phyRgb.PROFILES[state.profile].gridSize}×${phyRgb.PROFILES[state.profile].gridSize}`;
+  els.activePhySummary.textContent = phyLabel;
+  els.sendSettingsMeta.textContent = `${isOfdm ? 'OFDM' : 'RGB'} · ${state.fps} FPS`;
   els.fpsReadout.textContent = `${state.fps} FPS`;
 
+  const rawKBps = (payloadBytes * state.fps) / 1024;
   if (!state.encoder) {
-    els.estTime.textContent = '—';
-    els.estFrames.textContent = '—';
+    els.estTime.textContent = 'Est. —';
     els.estRate.textContent = `${rawKBps.toFixed(1)} KB/s`;
+    els.estFrames.textContent = '—';
     return;
   }
 
@@ -269,9 +300,9 @@ function updateEstimateUI() {
     payloadBytes,
     fps: state.fps,
   });
-  els.estTime.textContent = formatDuration(est.estimatedSeconds);
-  els.estFrames.textContent = `~${est.totalFrames}`;
+  els.estTime.textContent = `Est. ${formatDuration(est.estimatedSeconds)}`;
   els.estRate.textContent = `${est.effectiveKBps > 0 ? est.effectiveKBps.toFixed(1) : rawKBps.toFixed(1)} KB/s`;
+  els.estFrames.textContent = `~${est.totalFrames}`;
 }
 
 function updateSendButtons() {
@@ -288,20 +319,24 @@ function updateSendButtons() {
   els.expandPauseBtn.disabled = !hasEnc;
 }
 
-async function rebuildEncoder({ preserveStoppedState = true } = {}) {
+function renderPreview() {
+  activeTxPhy().renderPreviewFrame(els.txCanvas, activeTxProfile());
+}
+
+async function rebuildEncoder() {
   if (!state.rawFileBytes || !state.selectedFile) {
     state.encoder = null;
+    els.dropzone.hidden = false;
     els.fileSummary.hidden = true;
-    phy.renderPreviewFrame(els.txCanvas, state.profile);
-    updateEstimateUI();
+    els.sendDetailKv.hidden = true;
+    renderPreview();
+    updateSettingsUI();
     updateSendButtons();
     return;
   }
 
   showNotice(els.sendNotice, '');
-  const payloadBytes = getPayloadBytes(state.profile);
-  const wasPlaying = state.txStatus === 'playing';
-
+  const payloadBytes = getPayloadBytes();
   try {
     state.encoder = await FountainEncoder.create(state.rawFileBytes, {
       filename: state.selectedFile.name,
@@ -315,32 +350,29 @@ async function rebuildEncoder({ preserveStoppedState = true } = {}) {
   }
 
   const meta = state.encoder.getMetadata();
+  els.dropzone.hidden = true;
+  els.fileSummary.hidden = false;
+  els.sendDetailKv.hidden = false;
   els.sendFilename.textContent = meta.filename;
-  els.sendOrigSize.textContent = formatBytes(meta.originalSize);
   if (meta.compressed && meta.originalSize > 0) {
     const saved = Math.round((1 - meta.compressedSize / meta.originalSize) * 100);
-    els.sendWireSize.textContent = `${formatBytes(meta.compressedSize)} (-${saved}%)`;
+    els.sendFileSub.textContent = `${formatBytes(meta.originalSize)} → ${formatBytes(meta.compressedSize)} (-${saved}%)`;
+    els.sendWireSize.textContent = `${formatBytes(meta.compressedSize)} (gzip)`;
   } else {
+    els.sendFileSub.textContent = `${formatBytes(meta.originalSize)} · ${meta.blockCount} blocks`;
     els.sendWireSize.textContent = `${formatBytes(meta.compressedSize)} (raw)`;
   }
   els.sendBlockCount.textContent = String(meta.blockCount);
   els.sendTransferId.textContent = `0x${meta.transferId.toString(16).toUpperCase().padStart(4, '0')}`;
   els.sendSha256.textContent = `SHA-256: ${meta.sha256Hex}`;
-  els.fileSummary.hidden = false;
 
-  // Render first frame immediately as preview
-  if (preserveStoppedState && !wasPlaying) {
-    const firstPkt = state.encoder.nextPacket(payloadBytes);
-    phy.encodeFrame(firstPkt, els.txCanvas, { profile: state.profile });
-    state.encoder.reset();
-    els.txFrame.textContent = '0';
-    els.txPacketInfo.textContent = 'Ready';
-    els.txFps.textContent = '0.0';
-    els.txElapsed.textContent = '0:00';
-    els.expandFrameLabel.textContent = 'Ready';
-  }
+  const firstPkt = state.encoder.nextPacket(payloadBytes);
+  activeTxPhy().encodeFrame(firstPkt, els.txCanvas, { profile: activeTxProfile() });
+  state.encoder.reset();
 
-  updateEstimateUI();
+  els.txStatusLine.textContent = 'Frame 0 · Ready';
+  els.expandFrameLabel.textContent = 'Ready';
+  updateSettingsUI();
   updateSendButtons();
 }
 
@@ -348,9 +380,8 @@ async function handleSelectedFile(file) {
   if (!file) return;
   stopSending();
   try {
-    const buffer = await file.arrayBuffer();
     state.selectedFile = file;
-    state.rawFileBytes = new Uint8Array(buffer);
+    state.rawFileBytes = new Uint8Array(await file.arrayBuffer());
     await rebuildEncoder();
   } catch (err) {
     showNotice(els.sendNotice, `Could not read file: ${err.message}`);
@@ -358,9 +389,9 @@ async function handleSelectedFile(file) {
 }
 
 function emitOneFrame(now) {
-  const payloadBytes = getPayloadBytes(state.profile);
+  const payloadBytes = getPayloadBytes();
   const packet = state.encoder.nextPacket(payloadBytes);
-  phy.encodeFrame(packet, els.txCanvas, { profile: state.profile });
+  activeTxPhy().encodeFrame(packet, els.txCanvas, { profile: activeTxProfile() });
 
   state.txFramesSent++;
   state.txFrameTimes.push(now);
@@ -374,15 +405,10 @@ function emitOneFrame(now) {
   const info = state.encoder.lastPacketInfo;
   const label = info.type === 'meta'
     ? `Meta ${info.metaChunkIndex + 1}/${info.metaChunkCount}`
-    : `Data deg ${info.degree}`;
+    : `deg ${info.degree}`;
 
-  els.txFrame.textContent = String(state.txFramesSent);
-  els.txPacketInfo.textContent = label;
-  els.txFps.textContent = actualFps.toFixed(1);
+  els.txStatusLine.textContent = `Frame ${state.txFramesSent} · ${label} · ${actualFps.toFixed(1)} FPS`;
   els.expandFrameLabel.textContent = `Frame ${state.txFramesSent} · ${label}`;
-
-  const elapsedSec = (state.txPausedElapsedMs + (now - state.txStartMs)) / 1000;
-  els.txElapsed.textContent = formatDuration(elapsedSec);
 }
 
 function txLoop(now) {
@@ -390,7 +416,6 @@ function txLoop(now) {
   const interval = 1000 / state.fps;
   if (state.txLastEmitMs === 0 || now - state.txLastEmitMs >= interval - 1) {
     emitOneFrame(now);
-    // Keep cadence steady without runaway catch-up bursts after tab switches
     state.txLastEmitMs = state.txLastEmitMs === 0 || now - state.txLastEmitMs > interval * 2
       ? now
       : state.txLastEmitMs + interval;
@@ -399,18 +424,13 @@ function txLoop(now) {
 }
 
 function startSending() {
-  if (!state.encoder) return;
-  if (state.txStatus === 'playing') return;
-
-  const now = performance.now();
+  if (!state.encoder || state.txStatus === 'playing') return;
   if (state.txStatus === 'idle') {
     state.encoder.reset();
     state.txFramesSent = 0;
-    state.txPausedElapsedMs = 0;
     state.txFrameTimes = [];
     state.txLastEmitMs = 0;
   }
-  state.txStartMs = now;
   state.txStatus = 'playing';
   updateSendButtons();
   state.txRafId = requestAnimationFrame(txLoop);
@@ -420,7 +440,6 @@ function pauseSending() {
   if (state.txStatus !== 'playing') return;
   if (state.txRafId) cancelAnimationFrame(state.txRafId);
   state.txRafId = null;
-  state.txPausedElapsedMs += performance.now() - state.txStartMs;
   state.txStatus = 'paused';
   updateSendButtons();
 }
@@ -430,29 +449,23 @@ function stopSending() {
   state.txRafId = null;
   state.txStatus = 'idle';
   state.txFramesSent = 0;
-  state.txPausedElapsedMs = 0;
   state.txFrameTimes = [];
   state.txLastEmitMs = 0;
 
   if (state.encoder) {
     state.encoder.reset();
-    const firstPkt = state.encoder.nextPacket(getPayloadBytes(state.profile));
-    phy.encodeFrame(firstPkt, els.txCanvas, { profile: state.profile });
+    const firstPkt = state.encoder.nextPacket(getPayloadBytes());
+    activeTxPhy().encodeFrame(firstPkt, els.txCanvas, { profile: activeTxProfile() });
     state.encoder.reset();
-    els.txPacketInfo.textContent = 'Ready';
+    els.txStatusLine.textContent = 'Frame 0 · Ready';
   } else {
-    phy.renderPreviewFrame(els.txCanvas, state.profile);
-    els.txPacketInfo.textContent = 'Idle';
+    renderPreview();
+    els.txStatusLine.textContent = 'Frame 0 · Idle';
   }
-
-  els.txFrame.textContent = '0';
-  els.txFps.textContent = '0.0';
-  els.txElapsed.textContent = '0:00';
-  els.expandFrameLabel.textContent = 'Frame 0';
+  els.expandFrameLabel.textContent = 'Ready';
   updateSendButtons();
 }
 
-// Wire Send UI Events
 els.fileInput.addEventListener('change', (e) => {
   const file = e.target.files?.[0];
   if (file) handleSelectedFile(file);
@@ -482,12 +495,19 @@ els.clearFileBtn.addEventListener('click', () => {
   stopSending();
   state.selectedFile = null;
   state.rawFileBytes = null;
-  state.encoder = null;
-  els.fileSummary.hidden = true;
-  phy.renderPreviewFrame(els.txCanvas, state.profile);
-  updateEstimateUI();
-  updateSendButtons();
+  rebuildEncoder();
 });
+
+for (const btn of els.phyBtns) {
+  btn.addEventListener('click', async () => {
+    const nextPhy = btn.dataset.phy;
+    if (!PHY_MODULES[nextPhy] || nextPhy === state.phyId) return;
+    stopSending();
+    state.phyId = nextPhy;
+    updateSettingsUI();
+    await rebuildEncoder();
+  });
+}
 
 for (const btn of els.densityBtns) {
   btn.addEventListener('click', async () => {
@@ -495,14 +515,14 @@ for (const btn of els.densityBtns) {
     if (next === state.profile) return;
     stopSending();
     state.profile = next;
-    updateDensityUI();
+    updateSettingsUI();
     await rebuildEncoder();
   });
 }
 
 els.fpsSlider.addEventListener('input', () => {
   state.fps = Number(els.fpsSlider.value);
-  updateEstimateUI();
+  updateSettingsUI();
 });
 
 els.gzipToggle.addEventListener('change', async () => {
@@ -517,13 +537,8 @@ els.sendPauseBtn.addEventListener('click', () => {
   else if (state.txStatus === 'paused') startSending();
 });
 els.sendStopBtn.addEventListener('click', stopSending);
-
-els.expandBtn.addEventListener('click', () => {
-  els.emitterFrame.classList.add('expanded');
-});
-els.expandCloseBtn.addEventListener('click', () => {
-  els.emitterFrame.classList.remove('expanded');
-});
+els.expandBtn.addEventListener('click', () => els.emitterFrame.classList.add('expanded'));
+els.expandCloseBtn.addEventListener('click', () => els.emitterFrame.classList.remove('expanded'));
 els.expandPauseBtn.addEventListener('click', () => {
   if (state.txStatus === 'playing') pauseSending();
   else startSending();
@@ -540,16 +555,14 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// --- RECEIVE MODE ---
+// --- RECEIVE MODE (Auto-detects RGB Grid vs 2D FFT-OFDM) ---
 
 function mapVideoPointToOverlay(pt, videoW, videoH, overlayW, overlayH) {
-  // Matches CSS object-fit: cover on the <video>
   const videoAspect = videoW / Math.max(1, videoH);
   const viewAspect = overlayW / Math.max(1, overlayH);
   let scale;
   let offsetX = 0;
   let offsetY = 0;
-
   if (videoAspect > viewAspect) {
     scale = overlayH / videoH;
     offsetX = (overlayW - videoW * scale) * 0.5;
@@ -560,7 +573,7 @@ function mapVideoPointToOverlay(pt, videoW, videoH, overlayW, overlayH) {
   return { x: pt.x * scale + offsetX, y: pt.y * scale + offsetY };
 }
 
-function drawOverlay(corners, isPacketValid, videoW, videoH) {
+function drawOverlay(corners, mode, isPacketValid, videoW, videoH) {
   const rect = els.rxViewport.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cw = Math.max(1, Math.round(rect.width * dpr));
@@ -574,9 +587,17 @@ function drawOverlay(corners, isPacketValid, videoW, videoH) {
   ctx.clearRect(0, 0, cw, ch);
   if (!corners || corners.length !== 4 || !videoW || !videoH) return;
 
+  // Reject wildly out-of-frame corner artifacts before drawing
+  for (let i = 0; i < 4; i++) {
+    const p = corners[i];
+    if (p.x < -videoW * 0.08 || p.x > videoW * 1.08 || p.y < -videoH * 0.08 || p.y > videoH * 1.08) {
+      return;
+    }
+  }
+
   const mapped = corners.map((p) => mapVideoPointToOverlay(p, videoW, videoH, cw, ch));
   const strokeColor = isPacketValid ? '#10b981' : '#f59e0b';
-  const fillColor = isPacketValid ? 'rgba(16, 185, 129, 0.10)' : 'rgba(245, 158, 11, 0.08)';
+  const fillColor = isPacketValid ? 'rgba(16, 185, 129, 0.10)' : 'rgba(245, 158, 11, 0.07)';
 
   ctx.save();
   ctx.beginPath();
@@ -589,20 +610,17 @@ function drawOverlay(corners, isPacketValid, videoW, videoH) {
   ctx.strokeStyle = strokeColor;
   ctx.stroke();
 
-  // Corner markers (BR highlighted differently to confirm asymmetric orientation lock)
-  const labels = ['TL', 'TR', 'BR', 'BL'];
-  ctx.font = `600 ${11 * dpr}px ${getComputedStyle(document.body).fontFamily}`;
+  // Highlight unique asymmetric anchor corner (BR for RGB, TL for OFDM)
+  const anchorIdx = mode === 'ofdm-2d' ? 0 : 2;
   for (let i = 0; i < 4; i++) {
     const p = mapped[i];
     ctx.beginPath();
-    ctx.arc(p.x, p.y, (i === 2 ? 6 : 4.5) * dpr, 0, Math.PI * 2);
-    ctx.fillStyle = i === 2 ? '#ffffff' : strokeColor;
+    ctx.arc(p.x, p.y, (i === anchorIdx ? 5.5 : 4) * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = i === anchorIdx ? '#ffffff' : strokeColor;
     ctx.fill();
     ctx.lineWidth = 1.5 * dpr;
     ctx.strokeStyle = '#0b0d10';
     ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(labels[i], p.x + 8 * dpr, p.y - 6 * dpr);
   }
   ctx.restore();
 }
@@ -616,7 +634,7 @@ function clearOverlay() {
 function updateSwatches(centroids) {
   if (!centroids || centroids.length !== 8) return;
   for (let i = 0; i < 8; i++) {
-    const code = phy.CALIBRATION_ORDER[i];
+    const code = phyRgb.CALIBRATION_ORDER[i];
     const [r, g, b] = centroids[code];
     els.rxSwatches[i].style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
     els.rxSwatches[i].title = `RGB(${r}, ${g}, ${b})`;
@@ -635,58 +653,64 @@ function updateReceiveTelemetry(now = performance.now()) {
     els.rxTelemetry.classList.add('frozen');
     els.rxFpsLabel.textContent = 'Elapsed';
     els.rxFps.textContent = `${snap.elapsedSec.toFixed(1)}s`;
-    els.rxDecodeMs.textContent = snap.avgDecodeMs > 0
-      ? `avg ${snap.avgDecodeMs.toFixed(1)} ms/frame`
-      : 'verified';
-    els.rxPpsLabel.textContent = 'Avg pkts/s';
-    els.rxPps.textContent = snap.avgPps.toFixed(1);
-    els.rxCrcStats.textContent = snap.crcDropPct != null
-      ? `${snap.crcErrors} CRC (${snap.crcDropPct}%)`
-      : `${snap.crcErrors} CRC drop`;
-    els.rxPct.textContent = '100%';
-    els.rxBlocks.textContent = snap.overheadRatio != null
-      ? `${snap.received} / ${snap.needed} · ${snap.overheadRatio.toFixed(2)}×`
-      : `${snap.received} / ${snap.needed} blocks`;
-    els.rxProgressFill.style.width = '100%';
-    els.rxProgressBar.setAttribute('aria-valuenow', '100');
+    els.rxPpsLabel.textContent = 'Unique/s';
+    els.rxPps.textContent = snap.avgUniquePps.toFixed(1);
     els.rxKbpsLabel.textContent = 'Avg Speed';
     els.rxKbps.textContent = `${snap.avgKbps.toFixed(1)} KB/s`;
-    els.rxDupes.textContent = `${snap.duplicatePackets} dup skip`;
+    els.rxPctLabel.textContent = '100%';
+    els.rxProgressFill.style.width = '100%';
+    els.rxProgressBar.setAttribute('aria-valuenow', '100');
+
+    els.rxBlocks.textContent = snap.overheadRatio != null
+      ? `${snap.received} / ${snap.needed} (${snap.overheadRatio.toFixed(2)}×)`
+      : `${snap.received} / ${snap.needed}`;
+    els.rxDecodeMs.textContent = snap.avgDecodeMs > 0 ? `avg ${snap.avgDecodeMs.toFixed(1)} ms` : '—';
+    els.rxReadsPps.textContent = `${snap.avgReadsPps.toFixed(1)}/s`;
+    els.rxCrcStats.textContent = snap.crcDropPct != null
+      ? `${snap.crcErrors} (${snap.crcDropPct}%)`
+      : String(snap.crcErrors);
+    els.rxDupes.textContent = String(snap.duplicatePackets);
+    els.rxDetailsMeta.textContent = `${snap.modeLabel} · ${snap.crcErrors} CRC`;
   } else {
     els.rxTelemetry.classList.remove('frozen');
     pruneRolling(state.rxScanTimes, now);
     pruneRolling(state.rxValidTimes, now);
+    pruneRolling(state.rxUniqueDataTimes, now);
     pruneRolling(state.rxUniqueBytesWindow, now);
     pruneRolling(state.rxDecodeMsWindow, now);
 
     const scanFps = state.rxScanTimes.length >= 2
       ? ((state.rxScanTimes.length - 1) * 1000) / Math.max(1, now - state.rxScanTimes[0].t)
       : 0;
-    const pps = state.rxValidTimes.length > 0
-      ? (state.rxValidTimes.length * 1000) / 2000
-      : 0;
-    const bytesSum = state.rxUniqueBytesWindow.reduce((acc, e) => acc + e.b, 0);
-    const kbps = bytesSum / 1024 / 2;
+    const uniquePps = (state.rxUniqueDataTimes.length * 1000) / 2000;
+    const readsPps = (state.rxValidTimes.length * 1000) / 2000;
+    const kbps = state.rxUniqueBytesWindow.reduce((acc, e) => acc + e.b, 0) / 1024 / 2;
     const avgMs = state.rxDecodeMsWindow.length > 0
       ? state.rxDecodeMsWindow.reduce((acc, e) => acc + e.ms, 0) / state.rxDecodeMsWindow.length
       : state.rxLastDecodeMs;
 
-    els.rxFpsLabel.textContent = 'Camera FPS';
+    els.rxFpsLabel.textContent = 'FPS';
     els.rxFps.textContent = scanFps.toFixed(1);
-    els.rxDecodeMs.textContent = `${avgMs.toFixed(1)} ms/frame`;
-    els.rxPpsLabel.textContent = 'Valid pkts/s';
-    els.rxPps.textContent = pps.toFixed(1);
-    els.rxCrcStats.textContent = `${st.crcErrors} CRC drop`;
+    els.rxPpsLabel.textContent = 'Unique/s';
+    els.rxPps.textContent = uniquePps.toFixed(1);
+    els.rxKbpsLabel.textContent = 'Speed';
+    els.rxKbps.textContent = `${kbps.toFixed(1)} KB/s`;
 
     const pct = Math.min(100, Math.round(st.progress * 100));
-    els.rxPct.textContent = `${pct}%`;
-    els.rxBlocks.textContent = `${st.received} / ${st.needed} blocks`;
+    els.rxPctLabel.textContent = st.metadata ? `${pct}% · ${st.received}/${st.needed}` : `${pct}%`;
     els.rxProgressFill.style.width = `${pct}%`;
     els.rxProgressBar.setAttribute('aria-valuenow', String(pct));
 
-    els.rxKbpsLabel.textContent = 'Speed';
-    els.rxKbps.textContent = `${kbps.toFixed(1)} KB/s`;
-    els.rxDupes.textContent = `${st.duplicatePackets} dup skip`;
+    els.rxBlocks.textContent = `${st.received} / ${st.needed}`;
+    els.rxDecodeMs.textContent = `${avgMs.toFixed(1)} ms`;
+    els.rxReadsPps.textContent = `${readsPps.toFixed(1)}/s`;
+    els.rxCrcStats.textContent = String(st.crcErrors);
+    els.rxDupes.textContent = String(st.duplicatePackets);
+
+    const shortMode = state.rxLockedMode
+      ? (state.rxLockedMode === 'ofdm-2d' ? 'OFDM' : 'RGB')
+      : 'Auto';
+    els.rxDetailsMeta.textContent = `${shortMode} · ${st.crcErrors} CRC`;
   }
 
   if (st.metadata) {
@@ -694,14 +718,18 @@ function updateReceiveTelemetry(now = performance.now()) {
     els.rxIncomingFile.textContent = `${st.metadata.filename} (${formatBytes(st.metadata.originalSize)}${gz})`;
     els.rxTransferId.textContent = `0x${st.transferId.toString(16).toUpperCase().padStart(4, '0')}`;
   } else if (st.preMetaCount > 0) {
-    els.rxIncomingFile.textContent = `Buffering ${st.preMetaCount} packet(s) before metadata…`;
+    els.rxIncomingFile.textContent = `Buffering ${st.preMetaCount} packet(s)…`;
     els.rxTransferId.textContent = st.transferId != null
       ? `0x${st.transferId.toString(16).toUpperCase().padStart(4, '0')}`
       : '—';
   } else {
-    els.rxIncomingFile.textContent = 'Waiting for metadata packet…';
+    els.rxIncomingFile.textContent = 'Waiting for transfer…';
     els.rxTransferId.textContent = '—';
   }
+
+  els.rxModeVal.textContent = state.rxLockedMode
+    ? modeBadgeText(state.rxLockedMode, state.rxLockedGridSize)
+    : 'Auto';
 
   if (st.isComplete && st.file && !state.rxCompletedSnapshot) {
     showCompletedFile(st.file, st, now);
@@ -715,26 +743,25 @@ function showCompletedFile(file, st, now = performance.now()) {
     state.rxCompletedBlobUrl = null;
   }
   state.rxCompletedFile = file;
-  if (file.blob) {
-    state.rxCompletedBlobUrl = URL.createObjectURL(file.blob);
-  }
+  if (file.blob) state.rxCompletedBlobUrl = URL.createObjectURL(file.blob);
 
   const elapsedSec = state.decoder.lastTransferStartMs
     ? Math.max(0.05, (now - state.decoder.lastTransferStartMs) / 1000)
     : 0.05;
   const avgKbps = (file.originalSize / 1024) / elapsedSec;
-  const avgPps = st.validPackets / elapsedSec;
+  const avgUniquePps = st.uniqueDataPackets / elapsedSec;
+  const avgReadsPps = st.validPackets / elapsedSec;
   const totalAttempts = st.validPackets + st.crcErrors;
   const crcDropPct = totalAttempts > 0 ? Math.round((st.crcErrors / totalAttempts) * 100) : null;
   const overheadRatio = st.needed > 0 ? st.uniqueDataPackets / st.needed : null;
-  const avgDecodeMs = state.rxTotalDecodeCount > 0
-    ? state.rxTotalDecodeMs / state.rxTotalDecodeCount
-    : 0;
+  const avgDecodeMs = state.rxTotalDecodeCount > 0 ? state.rxTotalDecodeMs / state.rxTotalDecodeCount : 0;
+  const modeLabel = state.rxLockedMode ? (state.rxLockedMode === 'ofdm-2d' ? 'OFDM' : 'RGB') : 'Auto';
 
   state.rxCompletedSnapshot = {
     elapsedSec,
     avgKbps,
-    avgPps,
+    avgUniquePps,
+    avgReadsPps,
     avgDecodeMs,
     crcErrors: st.crcErrors,
     crcDropPct,
@@ -742,6 +769,7 @@ function showCompletedFile(file, st, now = performance.now()) {
     received: st.received,
     needed: st.needed,
     overheadRatio,
+    modeLabel,
   };
 
   els.rxComplete.hidden = false;
@@ -749,13 +777,16 @@ function showCompletedFile(file, st, now = performance.now()) {
   els.rxVerifyBadge.classList.toggle('failed', !file.verified);
   els.rxVerifyBadge.textContent = file.verified ? 'SHA-256 Verified' : 'Integrity Check Failed';
   els.rxFileName.textContent = file.name;
-  els.rxFileMeta.textContent = `${formatBytes(file.originalSize)} · ${elapsedSec.toFixed(1)}s · ${avgKbps.toFixed(1)} KB/s avg · SHA-256 ${file.sha256}`;
+  // Non-breaking space prevents awkward mid-word wrap ("av / g")
+  els.rxFileStats.textContent = `${formatBytes(file.originalSize)} · ${elapsedSec.toFixed(1)}s · ${avgKbps.toFixed(1)}\u00a0KB/s\u00a0avg`;
+  els.rxFileHash.textContent = `SHA-256 ${file.sha256}`;
   els.rxStatus.textContent = file.verified ? 'Transfer complete' : 'SHA-256 mismatch';
 
   if (state.rxRunning) {
     stopCamera({ preserveStatus: true, completed: true });
   } else {
-    els.rxStartBtn.textContent = 'Scan Next';
+    els.rxToggleBtn.textContent = 'Scan Next';
+    els.rxToggleBtn.classList.add('btn-primary');
   }
 
   updateReceiveTelemetry(now);
@@ -768,35 +799,59 @@ function resetDecoder() {
   state.decoder.reset();
   state.rxScanTimes = [];
   state.rxValidTimes = [];
+  state.rxUniqueDataTimes = [];
   state.rxUniqueBytesWindow = [];
   state.rxDecodeMsWindow = [];
   state.rxTotalDecodeMs = 0;
   state.rxTotalDecodeCount = 0;
   state.rxLastDecodeMs = 0;
+  state.rxLockedMode = null;
+  state.rxLockedGridSize = null;
   state.rxCompletedFile = null;
   state.rxCompletedSnapshot = null;
-  state.rxLastTransferId = null;
   if (state.rxCompletedBlobUrl) {
     URL.revokeObjectURL(state.rxCompletedBlobUrl);
     state.rxCompletedBlobUrl = null;
   }
   els.rxComplete.hidden = true;
   els.rxEmpty.classList.remove('done');
-  els.rxEmptyText.textContent = 'Point the rear camera at the sender’s white-framed RGB grid. Corner fiducials lock automatically.';
-  els.rxStartBtn.textContent = 'Start Camera';
+  els.rxEmptyText.textContent = 'Point at either an RGB Grid or 2D FFT-OFDM sender. Modulation locks automatically.';
+  if (!state.rxRunning) {
+    els.rxToggleBtn.textContent = 'Start Camera';
+    els.rxToggleBtn.classList.add('btn-primary');
+    els.rxStatus.textContent = 'Auto-detects RGB & OFDM';
+  } else {
+    els.rxStatus.textContent = 'Scanning…';
+  }
   els.rxSwatches.forEach((s) => { s.style.backgroundColor = '#1f262f'; });
   updateReceiveTelemetry();
-  if (state.rxRunning) els.rxStatus.textContent = 'Scanning…';
+}
+
+function detectAuto(imageData) {
+  const quad = findFiducialQuad(imageData, { expectedMode: 'auto', maxDim: 560 });
+  if (!quad) return null;
+
+  if (quad.mode === 'ofdm-2d') {
+    return phyOfdm.detectFrame(imageData, {
+      preDetectedQuad: quad,
+      returnGeometryOnFail: true,
+    });
+  }
+  return phyRgb.detectFrame(imageData, {
+    preDetectedQuad: quad,
+    gridSizeHint: state.rxLockedMode === 'rgb-grid' ? state.rxLockedGridSize : undefined,
+    returnGeometryOnFail: true,
+  });
 }
 
 async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
-  if (state.rxCompletedSnapshot) {
-    return { detected: null, packetAccepted: false };
-  }
+  if (state.rxCompletedSnapshot) return { detected: null, packetAccepted: false };
 
   const now = performance.now();
+  const prevUniqueData = state.decoder.uniqueDataPackets;
   const prevUniqueBytes = state.decoder.uniqueDataBytes;
-  const detected = phy.detectFrame(imageData, { returnGeometryOnFail: true });
+  const detected = detectAuto(imageData);
+
   state.rxScanTimes.push({ t: now });
   if (detected) {
     state.rxLastDecodeMs = detected.decodeMs;
@@ -808,46 +863,56 @@ async function processImageData(imageData, { drawLiveOverlay = true } = {}) {
   let packetAccepted = false;
   if (detected && detected.packetBytes) {
     updateSwatches(detected.centroids);
-    if (drawLiveOverlay) {
-      els.rxGridBadge.textContent = `${detected.gridSize}×${detected.gridSize}`;
-      els.rxGridBadge.hidden = false;
-    }
-
     const res = await state.decoder.ingestPacket(detected.packetBytes);
     if (res.accepted) {
       packetAccepted = true;
+      state.rxLockedMode = detected.mode;
+      state.rxLockedGridSize = detected.gridSize;
       state.rxValidTimes.push({ t: now });
-      const deltaBytes = state.decoder.uniqueDataBytes - prevUniqueBytes;
-      if (deltaBytes > 0) {
-        state.rxUniqueBytesWindow.push({ t: now, b: deltaBytes });
-      }
-      if (res.transferId !== state.rxLastTransferId) {
-        state.rxLastTransferId = res.transferId;
+
+      if (state.decoder.uniqueDataPackets > prevUniqueData) {
+        state.rxUniqueDataTimes.push({ t: now });
+        state.rxUniqueBytesWindow.push({ t: now, b: state.decoder.uniqueDataBytes - prevUniqueBytes });
       }
     }
-  } else if (detected && detected.gridSize && drawLiveOverlay) {
-    els.rxGridBadge.textContent = `${detected.gridSize}×${detected.gridSize} (sync)`;
+    if (drawLiveOverlay) {
+      const badgeMode = state.rxLockedMode || detected.mode;
+      const badgeSize = state.rxLockedMode === detected.mode ? detected.gridSize : (state.rxLockedGridSize || detected.gridSize);
+      els.rxGridBadge.textContent = modeBadgeText(badgeMode, badgeSize);
+      els.rxGridBadge.hidden = false;
+    }
+  } else if (detected && drawLiveOverlay) {
+    const showMode = state.rxLockedMode || detected.mode;
+    const showSize = state.rxLockedMode === 'rgb-grid' ? state.rxLockedGridSize : detected.gridSize;
+    els.rxGridBadge.textContent = `${modeBadgeText(showMode, showSize)} · sync`;
     els.rxGridBadge.hidden = false;
   } else if (drawLiveOverlay) {
     els.rxGridBadge.hidden = true;
   }
 
   if (drawLiveOverlay && !state.rxCompletedSnapshot) {
-    drawOverlay(detected?.corners ?? null, packetAccepted, imageData.width, imageData.height);
-    state.rxLastOverlayAt = now;
+    const showCorners = detected?.corners && (!state.rxLockedMode || packetAccepted || detected.mode === state.rxLockedMode)
+      ? detected.corners
+      : null;
+    drawOverlay(showCorners, detected?.mode, packetAccepted, imageData.width, imageData.height);
   }
 
   updateReceiveTelemetry(now);
   return { detected, packetAccepted };
 }
 
-function rxLoop() {
+function rxLoop(now) {
   if (!state.rxRunning) return;
   const video = els.rxVideo;
-  if (video.readyState >= 2 && !state.rxProcessing) {
+  if (
+    video.readyState >= 2 &&
+    !state.rxProcessing &&
+    now - state.rxLastScanAt >= MIN_RX_SCAN_INTERVAL_MS
+  ) {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (vw > 0 && vh > 0) {
+      state.rxLastScanAt = now;
       if (state.rxCaptureCanvas.width !== vw || state.rxCaptureCanvas.height !== vh) {
         state.rxCaptureCanvas.width = vw;
         state.rxCaptureCanvas.height = vh;
@@ -879,44 +944,35 @@ async function refreshCameraDevices() {
 async function startCamera(deviceId = null) {
   showNotice(els.rxNotice, '');
   if (!navigator.mediaDevices?.getUserMedia) {
-    showNotice(els.rxNotice, 'Camera API unavailable. Open over HTTPS or localhost, or use Decode Image.');
+    showNotice(els.rxNotice, 'Camera API unavailable. Open over HTTPS or localhost, or use Decode Image in Diagnostics.');
     return;
   }
-
-  if (state.decoder.getState().isComplete) {
-    resetDecoder();
-  }
+  if (state.decoder.getState().isComplete) resetDecoder();
   stopCamera();
 
   const videoConstraints = {
     width: { ideal: 1280, min: 640 },
     height: { ideal: 720, min: 480 },
   };
-  if (deviceId) {
-    videoConstraints.deviceId = { exact: deviceId };
-  } else {
-    videoConstraints.facingMode = { ideal: 'environment' };
-  }
+  if (deviceId) videoConstraints.deviceId = { exact: deviceId };
+  else videoConstraints.facingMode = { ideal: 'environment' };
 
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: videoConstraints,
-    });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
     state.rxStream = stream;
     els.rxVideo.srcObject = stream;
     await els.rxVideo.play();
 
     state.rxRunning = true;
+    state.rxLastScanAt = 0;
     els.rxEmpty.hidden = true;
     els.rxEmpty.classList.remove('done');
-    els.rxStartBtn.disabled = true;
-    els.rxStopBtn.disabled = false;
+    els.rxToggleBtn.textContent = 'Stop';
+    els.rxToggleBtn.classList.remove('btn-primary');
+
     const track = stream.getVideoTracks()[0];
-    const settings = track?.getSettings?.() || {};
-    els.rxStatus.textContent = settings.width && settings.height
-      ? `Scanning · ${settings.width}×${settings.height}`
-      : 'Scanning…';
+    const s = track?.getSettings?.() || {};
+    els.rxStatus.textContent = s.width && s.height ? `Scanning · ${s.width}×${s.height}` : 'Scanning…';
 
     await refreshCameraDevices();
     state.rxRafId = requestAnimationFrame(rxLoop);
@@ -936,32 +992,26 @@ function stopCamera({ preserveStatus = false, completed = false } = {}) {
     state.rxStream = null;
   }
   els.rxVideo.srcObject = null;
-  els.rxStartBtn.disabled = false;
-  els.rxStopBtn.disabled = true;
   els.rxEmpty.hidden = false;
   clearOverlay();
 
+  els.rxToggleBtn.classList.add('btn-primary');
   if (completed) {
     els.rxEmpty.classList.add('done');
-    els.rxEmptyText.textContent = 'Transfer complete · camera paused. Save the file below or tap Scan Next.';
-    els.rxStartBtn.textContent = 'Scan Next';
+    els.rxEmptyText.textContent = 'Transfer complete · camera paused. Save below or tap Scan Next.';
+    els.rxToggleBtn.textContent = 'Scan Next';
   } else {
     els.rxEmpty.classList.remove('done');
-    els.rxEmptyText.textContent = 'Point the rear camera at the sender’s white-framed RGB grid. Corner fiducials lock automatically.';
-    els.rxStartBtn.textContent = 'Start Camera';
+    els.rxEmptyText.textContent = 'Point at either an RGB Grid or 2D FFT-OFDM sender. Modulation locks automatically.';
+    els.rxToggleBtn.textContent = 'Start Camera';
   }
-
-  if (!preserveStatus) {
-    els.rxStatus.textContent = 'Camera idle';
-  }
+  if (!preserveStatus) els.rxStatus.textContent = 'Auto-detects RGB & OFDM';
 }
 
 async function decodeStaticImageFile(file) {
   if (!file) return;
   showNotice(els.rxNotice, '');
-  if (state.decoder.getState().isComplete) {
-    resetDecoder();
-  }
+  if (state.decoder.getState().isComplete) resetDecoder();
   try {
     const bitmap = await createImageBitmap(file);
     const canvas = document.createElement('canvas');
@@ -974,32 +1024,32 @@ async function decodeStaticImageFile(file) {
 
     const { detected, packetAccepted } = await processImageData(imageData, { drawLiveOverlay: false });
     if (!detected || !detected.packetBytes) {
-      showNotice(els.rxNotice, 'No valid 8-color RGB grid detected in that image.');
+      showNotice(els.rxNotice, 'No RGB Grid or 2D FFT-OFDM frame detected in that image.');
     } else if (!packetAccepted) {
-      showNotice(els.rxNotice, `Grid (${detected.gridSize}×${detected.gridSize}) found, but CRC check rejected the packet.`);
+      showNotice(els.rxNotice, `${modeBadgeText(detected.mode, detected.gridSize)} detected, but CRC rejected the packet.`);
     } else if (!state.rxCompletedSnapshot) {
-      els.rxStatus.textContent = `Decoded ${detected.gridSize}×${detected.gridSize} image (${detected.decodeMs.toFixed(1)} ms)`;
+      els.rxStatus.textContent = `Decoded ${modeBadgeText(detected.mode, detected.gridSize)} (${detected.decodeMs.toFixed(1)} ms)`;
     }
   } catch (err) {
     showNotice(els.rxNotice, `Could not decode image: ${err.message}`);
   }
 }
 
-els.rxStartBtn.addEventListener('click', () => startCamera());
-els.rxStopBtn.addEventListener('click', () => stopCamera());
+els.rxToggleBtn.addEventListener('click', () => {
+  if (state.rxRunning) stopCamera();
+  else startCamera();
+});
 els.rxResetBtn.addEventListener('click', resetDecoder);
 els.rxSwitchBtn.addEventListener('click', () => {
   if (state.rxDevices.length < 2) return;
   state.rxDeviceIdx = (state.rxDeviceIdx + 1) % state.rxDevices.length;
   startCamera(state.rxDevices[state.rxDeviceIdx].deviceId);
 });
-
 els.rxImageInput.addEventListener('change', (e) => {
   const file = e.target.files?.[0];
   if (file) decodeStaticImageFile(file);
   e.target.value = '';
 });
-
 els.rxSaveBtn.addEventListener('click', () => {
   if (!state.rxCompletedFile || !state.rxCompletedBlobUrl) return;
   const a = document.createElement('a');
@@ -1010,24 +1060,17 @@ els.rxSaveBtn.addEventListener('click', () => {
   a.remove();
 });
 
-// --- Initialization ---
-
 function init() {
   if (!supportsGzip()) {
     els.gzipToggle.checked = false;
     els.gzipToggle.disabled = true;
-    els.gzipStatus.textContent = 'Unavailable in this browser (using raw bytes)';
+    els.gzipStatus.textContent = 'Unavailable in this browser';
     state.gzip = false;
   }
-
-  updateDensityUI();
+  updateSettingsUI();
   updateSendButtons();
-  phy.renderPreviewFrame(els.txCanvas, state.profile);
-
-  if (location.hash === '#receive') {
-    setMode('receive');
-  }
-
+  renderPreview();
+  if (location.hash === '#receive') setMode('receive');
   registerServiceWorker();
 }
 

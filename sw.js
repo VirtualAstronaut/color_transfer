@@ -1,11 +1,13 @@
-const CACHE_NAME = 'opticlink-v2';
+const CACHE_NAME = 'opticlink-v3';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './transport.js',
+  './phy-fiducials.js',
   './phy-rgb-grid.js',
+  './phy-ofdm-2d.js',
   './manifest.webmanifest',
   './icon.svg',
   './icon-192.png',
